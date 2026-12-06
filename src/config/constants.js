@@ -39,7 +39,18 @@ const GAME_REWARDS = {
   }
 };
 
+const RANK_TIERS = [
+  { title: 'Bronze', minScore: 0 },
+  { title: 'Silver', minScore: 1100 },
+  { title: 'Gold', minScore: 1300 },
+  { title: 'Platinum', minScore: 1500 },
+  { title: 'Diamond', minScore: 1700 },
+  { title: 'Master', minScore: 1900 },
+  { title: 'Grandmaster', minScore: 2100 }
+];
+
 module.exports = {
   TABLES,
-  GAME_REWARDS
+  GAME_REWARDS,
+  RANK_TIERS
 };

@@ -8,6 +8,7 @@ const userService = require('./user.service');
 const settingsService = require('./settings.service');
 const restrictionService = require('./restriction.service');
 const { CHAT_FRIEND_COLUMNS, chatFriend } = require('../utils/mappers');
+const { rankTitleForScore } = require('../utils/rank');
 
 const HISTORY_LIMIT = 50;
 
@@ -178,7 +179,7 @@ async function worldHistory(limit = WORLD_HISTORY_LIMIT, before = null) {
   let query = admin
     .from('world_chat_messages')
     .select(
-      'id, message, created_at, player:users!world_chat_messages_sender_id_fkey(id, username, avatar_url, avatar_emoji, level, rank_title)'
+      'id, message, created_at, player:users!world_chat_messages_sender_id_fkey(id, username, avatar_url, avatar_emoji, level, score, rank_title)'
     );
   if (Number.isInteger(beforeId) && beforeId > 0) query = query.lt('id', beforeId);
 
@@ -205,7 +206,7 @@ function worldRow(row) {
       avatar_url: player.avatar_url,
       avatar_emoji: player.avatar_emoji,
       level: player.level,
-      rank_title: player.rank_title
+      rank_title: rankTitleForScore(player.score, player.rank_title)
     }
   };
 }
@@ -237,7 +238,7 @@ async function saveWorldMessage(sender, rawMessage) {
       .from('world_chat_messages')
       .insert({ sender_id: sender.id, message })
       .select(
-        'id, message, created_at, player:users!world_chat_messages_sender_id_fkey(id, username, avatar_url, avatar_emoji, level, rank_title)'
+        'id, message, created_at, player:users!world_chat_messages_sender_id_fkey(id, username, avatar_url, avatar_emoji, level, score, rank_title)'
       )
       .single(),
     'Could not send the message'
@@ -258,5 +259,6 @@ module.exports = {
   world,
   saveWorldMessage,
   validateMessage,
+  applyModerationPolicy,
   worldRow
 };

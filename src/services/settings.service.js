@@ -2,7 +2,8 @@
 
 const { admin, one } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
-const { GAME_REWARDS } = require('../config/constants');
+const { GAME_REWARDS, RANK_TIERS } = require('../config/constants');
+const { rankTitleForScore, normalizeRankTiers, setRankTiers } = require('../utils/rank');
 const audit = require('./audit.service');
 
 const TTL_MS = 15_000;
@@ -11,13 +12,7 @@ const CACHE = new Map();
 const DEFAULTS = Object.freeze({
   game: {
     rewards: GAME_REWARDS,
-    ranks: [
-      { minLevel: 1, title: 'Bronze' },
-      { minLevel: 10, title: 'Silver' },
-      { minLevel: 20, title: 'Gold' },
-      { minLevel: 30, title: 'Platinum' },
-      { minLevel: 40, title: 'Diamond' }
-    ],
+    ranks: RANK_TIERS.map((tier) => ({ ...tier })),
     turnSeconds: 30,
     disconnectForfeitSeconds: 10,
     matchmakingMaxSeconds: 300,
@@ -119,12 +114,13 @@ function sanitizeGame(input = {}) {
 
   const ranks = Array.isArray(input.ranks)
     ? input.ranks
+        .filter((rank) => rank?.minScore !== undefined && rank?.minScore !== null && Number.isFinite(Number(rank.minScore)))
         .map((rank) => ({
-          minLevel: boundedNumber(rank?.minLevel, { min: 1, max: 10000, fallback: 1 }),
+          minScore: boundedNumber(rank.minScore, { min: 0, max: 10000000, fallback: 0 }),
           title: String(rank?.title || '').trim().slice(0, 24)
         }))
         .filter((rank) => rank.title)
-        .sort((a, b) => a.minLevel - b.minLevel)
+        .sort((a, b) => a.minScore - b.minScore)
         .slice(0, 20)
     : base.ranks;
 
@@ -281,6 +277,10 @@ async function set(actor, key, value, { req = null, merge = false } = {}) {
     'Could not save platform settings'
   );
   invalidate(cleanKey);
+  if (cleanKey === 'game') {
+    setRankTiers(next.ranks);
+    admin.rpc('sync_all_user_ranks').then(() => {}).catch(() => {});
+  }
   await audit.record(actor, 'settings.update', {
     targetType: 'setting',
     targetId: cleanKey,
@@ -291,7 +291,10 @@ async function set(actor, key, value, { req = null, merge = false } = {}) {
 }
 
 async function game() {
-  return get('game', DEFAULTS.game);
+  const config = await get('game', DEFAULTS.game);
+  const ranks = normalizeRankTiers(config?.ranks);
+  setRankTiers(ranks);
+  return { ...config, ranks };
 }
 
 async function rewards(mode, outcome) {
@@ -305,14 +308,9 @@ async function rewards(mode, outcome) {
   };
 }
 
-async function rankTitle(level) {
+async function rankTitle(score) {
   const config = await game();
-  const ranks = Array.isArray(config?.ranks) ? config.ranks : DEFAULTS.game.ranks;
-  let title = 'Bronze';
-  for (const rank of ranks) {
-    if (Number(level) >= Number(rank.minLevel)) title = rank.title;
-  }
-  return title;
+  return rankTitleForScore(score, config?.ranks?.[0]?.title || 'Bronze');
 }
 
 async function seo() {

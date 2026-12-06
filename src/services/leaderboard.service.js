@@ -1,8 +1,9 @@
 'use strict';
 
-const { rpc } = require('../utils/db');
+const { admin, many, rpc } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
 const { ladderEntry, ladderSelf } = require('../utils/mappers');
+const { rankTitleForScore } = require('../utils/rank');
 
 const TYPES = ['global', 'weekly', 'monthly', 'friends'];
 const MAX_PLAYERS = 50;
@@ -10,6 +11,33 @@ const MAX_PLAYERS = 50;
 const LADDER_CACHE = new Map();
 const LADDER_PROMISES = new Map();
 const LADDER_CACHE_TTL = 30 * 1000;
+
+// Weekly and monthly rows carry period points in `score`; rank is based on the
+// player's overall rating, so resolve that separately before assigning a tier.
+async function applyRatingRanks(players, selected) {
+  if (!players.length || (selected !== 'weekly' && selected !== 'monthly')) return players;
+  try {
+    const rows = await many(
+      admin
+        .from('users')
+        .select('id, score, rank_title')
+        .in('id', players.map((player) => player.id)),
+      'Could not load player ratings'
+    );
+    const byId = new Map(rows.map((row) => [String(row.id), row]));
+    return players.map((player) => {
+      const row = byId.get(String(player.id));
+      if (!row) return player;
+      return {
+        ...player,
+        rating: row.score,
+        rank_title: rankTitleForScore(row.score, player.rank_title)
+      };
+    });
+  } catch {
+    return players;
+  }
+}
 
 async function fetchCachedLadder(selected) {
   const cached = LADDER_CACHE.get(selected);
@@ -26,7 +54,10 @@ async function fetchCachedLadder(selected) {
         'Could not load the leaderboard'
       );
       if (!data) throw ApiError.internal('Leaderboard is unavailable');
-      const players = (data.players || []).slice(0, MAX_PLAYERS).map(ladderEntry);
+      const players = await applyRatingRanks(
+        (data.players || []).slice(0, MAX_PLAYERS).map(ladderEntry),
+        selected
+      );
       LADDER_CACHE.set(selected, { players, at: Date.now() });
       return players;
     } finally {
@@ -64,7 +95,10 @@ async function get(user, type) {
     'Could not load the leaderboard'
   );
   if (!data) throw ApiError.internal('Leaderboard is unavailable');
-  const players = (data.players || []).slice(0, MAX_PLAYERS).map(ladderEntry);
+  const players = await applyRatingRanks(
+    (data.players || []).slice(0, MAX_PLAYERS).map(ladderEntry),
+    selected
+  );
   if (selected !== 'friends') {
     LADDER_CACHE.set(selected, { players, at: Date.now() });
   }

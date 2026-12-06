@@ -1,6 +1,7 @@
 'use strict';
 
 const { admin, one, many, rpc, count, ApiError, cleanText, cleanMultiline, audit, MATCH_FILTERS, MATCH_MODES, MATCH_COLUMNS, toId, listParams, searchTerm, dateRange, pageResult, notify } = require('./_shared');
+const { rankTitleForScore } = require('../../utils/rank');
 
 async function listMatches(query = {}) {
   const params = listParams(query, 30);
@@ -256,10 +257,10 @@ function matchRow(row) {
     voided_at: row.voided_at,
     void_reason: row.void_reason,
     player1: row.player1
-      ? { id: row.player1.id, username: row.player1.username, avatar_emoji: row.player1.avatar_emoji, avatar_url: row.player1.avatar_url, level: row.player1.level, rank_title: row.player1.rank_title }
+      ? { id: row.player1.id, username: row.player1.username, avatar_emoji: row.player1.avatar_emoji, avatar_url: row.player1.avatar_url, level: row.player1.level, rank_title: rankTitleForScore(row.player1.score, row.player1.rank_title) }
       : null,
     player2: row.player2
-      ? { id: row.player2.id, username: row.player2.username, avatar_emoji: row.player2.avatar_emoji, avatar_url: row.player2.avatar_url, level: row.player2.level, rank_title: row.player2.rank_title }
+      ? { id: row.player2.id, username: row.player2.username, avatar_emoji: row.player2.avatar_emoji, avatar_url: row.player2.avatar_url, level: row.player2.level, rank_title: rankTitleForScore(row.player2.score, row.player2.rank_title) }
       : null
   };
 }

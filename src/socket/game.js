@@ -11,6 +11,7 @@ const settingsService = require('../services/settings.service');
 const restrictionService = require('../services/restriction.service');
 const { createRateLimiter, limited } = require('./rateLimit');
 const { invalidateUserCache } = require('../middleware/auth');
+const { rankTitleForScore } = require('../utils/rank');
 
 const WIN_LINES = [
   [0, 1, 2],
@@ -23,13 +24,35 @@ const WIN_LINES = [
   [2, 4, 6]
 ];
 
-const PLAYER_FIELDS = 'id, username, avatar_url, avatar_emoji, level, rank_title, is_online';
+const PLAYER_FIELDS = 'id, username, avatar_url, avatar_emoji, level, score, rank_title, is_online';
 
 const TURN_MS = 30_000;
 const DISCONNECT_FORFEIT_MS = 10_000;
 const QUEUE_MAX_MS = 5 * 60_000;
+const INITIAL_HANDOFF_GRACE_MS = 20_000;
 const FINISHED_RETENTION_MS = 2 * 60_000;
 const ABANDONED_GAME_MS = 30 * 60_000;
+
+let cachedTimings = {
+  turnMs: TURN_MS,
+  disconnectForfeitMs: DISCONNECT_FORFEIT_MS,
+  queueMaxMs: QUEUE_MAX_MS
+};
+let timingsLoadedAt = 0;
+
+async function refreshTimings() {
+  if (Date.now() - timingsLoadedAt < 15_000) return cachedTimings;
+  try {
+    const cfg = await settingsService.game();
+    cachedTimings = {
+      turnMs: Math.min(Math.max(Number(cfg?.turnSeconds) || 30, 5), 300) * 1000,
+      disconnectForfeitMs: Math.min(Math.max(Number(cfg?.disconnectForfeitSeconds) || 10, 3), 300) * 1000,
+      queueMaxMs: Math.min(Math.max(Number(cfg?.matchmakingMaxSeconds) || 300, 10), 3600) * 1000
+    };
+    timingsLoadedAt = Date.now();
+  } catch (_) {}
+  return cachedTimings;
+}
 
 const games = new Map();
 
@@ -70,7 +93,7 @@ function playerView(user) {
     avatar_url: user.avatar_url,
     avatar_emoji: user.avatar_emoji,
     level: user.level,
-    rank_title: user.rank_title
+    rank_title: rankTitleForScore(user.score, user.rank_title)
   };
 }
 
@@ -181,14 +204,15 @@ function armTurnTimer(game) {
   if (game.turnTimer) clearTimeout(game.turnTimer);
 
   const mark = game.currentTurn;
-  game.turnDeadline = Date.now() + TURN_MS;
+  const turnMs = game.turnMs || cachedTimings.turnMs;
+  game.turnDeadline = Date.now() + turnMs;
   game.turnTimer = setTimeout(() => {
     if (game.finished || game.currentTurn !== mark) return;
     const result = mark === 'X' ? 'player2' : 'player1';
     finishGame(game, result, { forfeit: true, reason: 'TURN_TIMEOUT' }).catch((error) => {
       console.error('[socket] turn timeout settlement failed:', error.message);
     });
-  }, TURN_MS);
+  }, turnMs);
   game.turnTimer.unref?.();
 }
 
@@ -206,10 +230,22 @@ async function startGame({ mode, first, second }) {
   }
 
   const gameId = generateId();
-  const [p1, p2] = await Promise.all([loadPlayer(first.userId), loadPlayer(second.userId)]);
-  if (!p1 || !p2) {
-    first.socket.emit('matchmaking:cancelled', { reason: 'PLAYER_LEFT' });
-    second.socket.emit('matchmaking:cancelled', { reason: 'PLAYER_LEFT' });
+  const [p1, p2, timings] = await Promise.all([
+    loadPlayer(first.userId),
+    loadPlayer(second.userId),
+    refreshTimings()
+  ]);
+
+  const s1 = io.sockets.sockets.get(first.socket.id);
+  const s2 = io.sockets.sockets.get(second.socket.id);
+  if (!p1 || !p2 || !s1?.connected || !s2?.connected) {
+    if (mode === 'ranked') {
+      if (s1?.connected) s1.emit('matchmaking:cancelled', { reason: 'PLAYER_LEFT' });
+      if (s2?.connected) s2.emit('matchmaking:cancelled', { reason: 'PLAYER_LEFT' });
+    } else {
+      if (s1?.connected) s1.emit('room:error', { error: 'Your opponent disconnected before the match started.' });
+      if (s2?.connected) s2.emit('room:error', { error: 'Your opponent disconnected before the match started.' });
+    }
     return null;
   }
 
@@ -225,13 +261,15 @@ async function startGame({ mode, first, second }) {
     moveCount: 0,
     startedAt: Date.now(),
     lastActivity: Date.now(),
+    turnMs: timings.turnMs,
+    disconnectForfeitMs: timings.disconnectForfeitMs,
     turnDeadline: null,
     turnTimer: null,
     finished: false,
     result: null,
     players: {
-      X: { userId: first.userId, socketId: first.socket.id, user: p1 },
-      O: { userId: second.userId, socketId: second.socket.id, user: p2 }
+      X: { userId: first.userId, socketId: first.socket.id, user: p1, joinedBoard: false },
+      O: { userId: second.userId, socketId: second.socket.id, user: p2, joinedBoard: false }
     },
     rematchRequests: new Set(),
     rematchStarting: false,
@@ -242,10 +280,8 @@ async function startGame({ mode, first, second }) {
   activeGameByUser.set(String(first.userId), gameId);
   activeGameByUser.set(String(second.userId), gameId);
 
-  const s1 = io.sockets.sockets.get(first.socket.id);
-  const s2 = io.sockets.sockets.get(second.socket.id);
-  if (s1) s1.join(`game:${gameId}`);
-  if (s2) s2.join(`game:${gameId}`);
+  s1.join(`game:${gameId}`);
+  s2.join(`game:${gameId}`);
 
   const payload = {
     gameId,
@@ -261,8 +297,8 @@ async function startGame({ mode, first, second }) {
   armTurnTimer(game);
   const deadline = game.turnDeadline;
 
-  if (s1) s1.emit('game:start', { ...payload, yourMark: 'X', turnDeadline: deadline });
-  if (s2) s2.emit('game:start', { ...payload, yourMark: 'O', turnDeadline: deadline });
+  s1.emit('game:start', { ...payload, yourMark: 'X', turnDeadline: deadline });
+  s2.emit('game:start', { ...payload, yourMark: 'O', turnDeadline: deadline });
 
   return game;
 }
@@ -411,9 +447,12 @@ function pumpMatchmakingQueue() {
     let secondIndex = -1;
     for (let j = i + 1; j < matchmakingQueue.length; j += 1) {
       const candidate = matchmakingQueue[j];
+      if (!socketIsLive(candidate.socketId) || hasActiveGame(candidate.userId)) {
+        matchmakingQueue.splice(j, 1);
+        j -= 1;
+        continue;
+      }
       if (candidate.userId === first.userId) continue;
-      if (!socketIsLive(candidate.socketId)) continue;
-      if (hasActiveGame(candidate.userId)) continue;
       secondIndex = j;
       break;
     }
@@ -462,9 +501,17 @@ function handleDisconnect(socket) {
 
   for (const [code, room] of rooms) {
     if (room.hostSocketId === socket.id) {
-
-      room.hostSocketId = null;
-      room.hostDisconnectedAt = Date.now();
+      const nextHostSocketId = presence
+        .socketsFor(room.hostUserId)
+        .find((id) => id !== socket.id && socketIsLive(id));
+      if (nextHostSocketId) {
+        room.hostSocketId = nextHostSocketId;
+        room.hostDisconnectedAt = null;
+        io.sockets.sockets.get(nextHostSocketId)?.join(`room:${code}`);
+      } else {
+        room.hostSocketId = null;
+        room.hostDisconnectedAt = Date.now();
+      }
     }
   }
 
@@ -476,6 +523,10 @@ function handleDisconnect(socket) {
     if (player.socketId !== socket.id) continue;
     if (game.disconnectTimers[mark]) clearTimeout(game.disconnectTimers[mark]);
 
+    const baseForfeitMs = game.disconnectForfeitMs || cachedTimings.disconnectForfeitMs;
+    const isInitialHandoff = !player.joinedBoard && game.moveCount === 0 && (Date.now() - game.startedAt) < 25_000;
+    const forfeitMs = isInitialHandoff ? Math.max(baseForfeitMs, INITIAL_HANDOFF_GRACE_MS) : baseForfeitMs;
+
     game.disconnectTimers[mark] = setTimeout(() => {
       if (game.finished) return;
       if (game.players[mark].socketId !== socket.id) return;
@@ -486,7 +537,7 @@ function handleDisconnect(socket) {
       }).catch((error) => {
         console.error('[socket] forfeit failed:', error.message);
       });
-    }, DISCONNECT_FORFEIT_MS);
+    }, forfeitMs);
     game.disconnectTimers[mark].unref?.();
   }
 }
@@ -555,7 +606,7 @@ function setupGameHandlers(socketServer) {
 
     socket.on('matchmaking:join', async (data = {}) => {
       if (!matchmakingLimiter()) {
-        limited(socket, 'matchmaking:join');
+        socket.emit('matchmaking:error', { error: 'Please wait a moment before searching again.' });
         return;
       }
 
@@ -578,18 +629,35 @@ function setupGameHandlers(socketServer) {
         return;
       }
 
+      const timings = await refreshTimings();
+      if (!socket.connected) return;
+      if (hasActiveGame(user.id)) {
+        socket.emit('matchmaking:error', {
+          error: 'You are already in a match. Finish it before searching again.'
+        });
+        return;
+      }
+
       const existing = matchmakingQueue.find((entry) => entry.userId === String(user.id));
       if (existing) {
+        const previousSocketId = existing.socketId;
         existing.socketId = socket.id;
         existing.joinedAt = Date.now();
-        socket.emit('matchmaking:searching', { position: matchmakingQueue.length, mode: 'ranked' });
+        existing.maxWaitMs = timings.queueMaxMs;
+        if (previousSocketId && previousSocketId !== socket.id) {
+          io.to(previousSocketId).emit('matchmaking:cancelled', { reason: 'REPLACED' });
+        }
+        const pos = matchmakingQueue.indexOf(existing) + 1;
+        socket.emit('matchmaking:searching', { position: pos, mode: 'ranked' });
+        pumpMatchmakingQueue();
         return;
       }
 
       matchmakingQueue.push({
         socketId: socket.id,
         userId: String(user.id),
-        joinedAt: Date.now()
+        joinedAt: Date.now(),
+        maxWaitMs: timings.queueMaxMs
       });
       socket.emit('matchmaking:searching', { position: matchmakingQueue.length, mode: 'ranked' });
       pumpMatchmakingQueue();
@@ -600,11 +668,26 @@ function setupGameHandlers(socketServer) {
       socket.emit('matchmaking:cancelled', { reason: 'CANCELLED' });
     });
 
-    socket.on('room:create', () => {
-      if (!roomLimiter()) return;
+    socket.on('room:create', (data = {}) => {
+      if (!roomLimiter()) {
+        socket.emit('room:error', { error: 'Please wait a moment before creating another room.' });
+        return;
+      }
       if (hasActiveGame(user.id)) {
         socket.emit('room:error', { error: 'You are already in a match.' });
         return;
+      }
+      if (data?.reuse) {
+        for (const [code, room] of rooms) {
+          if (room.hostUserId === String(user.id) && !room.starting) {
+            room.hostSocketId = socket.id;
+            room.hostDisconnectedAt = null;
+            room.createdAt = Date.now();
+            socket.join(`room:${code}`);
+            socket.emit('room:created', { code });
+            return;
+          }
+        }
       }
       for (const [code, room] of rooms) {
         if (room.hostUserId === String(user.id)) {
@@ -618,17 +701,25 @@ function setupGameHandlers(socketServer) {
         hostSocketId: socket.id,
         hostUserId: String(user.id),
         hostUsername: user.username,
-        createdAt: Date.now()
+        createdAt: Date.now(),
+        hostDisconnectedAt: null,
+        starting: false
       });
       socket.join(`room:${code}`);
       socket.emit('room:created', { code });
     });
 
     socket.on('room:join', (data = {}) => {
-      if (!roomLimiter()) return;
+      if (!roomLimiter()) {
+        socket.emit('room:error', { error: 'Please wait a moment before trying again.' });
+        return;
+      }
       const code = String(data.code || '').trim().toUpperCase();
       const room = rooms.get(code);
       if (!room) return socket.emit('room:error', { error: 'Room not found' });
+      if (room.starting) {
+        return socket.emit('room:error', { error: 'This match is already starting.' });
+      }
       if (room.hostUserId === String(user.id)) {
         return socket.emit('room:error', { error: 'You are already hosting this room' });
       }
@@ -636,11 +727,16 @@ function setupGameHandlers(socketServer) {
         return socket.emit('room:error', { error: 'One of the players is already in a match.' });
       }
 
-      let hostSocket = room.hostSocketId ? io.sockets.sockets.get(room.hostSocketId) : null;
+      let hostSocket = room.hostSocketId && socketIsLive(room.hostSocketId)
+        ? io.sockets.sockets.get(room.hostSocketId)
+        : null;
       if (!hostSocket) {
-        const fallbackId = presence.socketsFor(room.hostUserId)[0];
+        const fallbackId = presence.socketsFor(room.hostUserId).find((id) => socketIsLive(id));
         hostSocket = fallbackId ? io.sockets.sockets.get(fallbackId) : null;
-        if (hostSocket) room.hostSocketId = hostSocket.id;
+        if (hostSocket) {
+          room.hostSocketId = hostSocket.id;
+          room.hostDisconnectedAt = null;
+        }
       }
       if (!hostSocket) {
         return socket.emit('room:error', { error: 'The host is reconnecting. Try again in a moment.' });
@@ -650,29 +746,33 @@ function setupGameHandlers(socketServer) {
         return socket.emit('room:error', { error: 'One of the players is already in a match.' });
       }
 
-      const accepted = pendingInvites.get(inviteKey(code, user.id));
-      if (accepted) {
-        pendingInvites.delete(inviteKey(code, user.id));
-        presence.socketsFor(room.hostUserId).forEach((socketId) => {
-          io.to(socketId).emit('room:inviteAccepted', {
-            roomCode: code,
-            inviteId: accepted.inviteId,
-            friendId: user.id,
-            username: user.username
-          });
-        });
-      }
-
-      rooms.delete(code);
-      clearRoomInvites(code);
+      room.starting = true;
       startGame({
         mode: 'friendly',
         first: { socket: hostSocket, userId: room.hostUserId },
         second: { socket, userId: String(user.id) }
       })
         .then((game) => {
-          if (!game) return;
+          if (!game) {
+            room.starting = false;
+            return;
+          }
 
+          const accepted = pendingInvites.get(inviteKey(code, user.id));
+          if (accepted) {
+            pendingInvites.delete(inviteKey(code, user.id));
+            presence.socketsFor(room.hostUserId).forEach((socketId) => {
+              io.to(socketId).emit('room:inviteAccepted', {
+                roomCode: code,
+                inviteId: accepted.inviteId,
+                friendId: user.id,
+                username: user.username
+              });
+            });
+          }
+
+          rooms.delete(code);
+          clearRoomInvites(code);
           for (const playerId of [room.hostUserId, String(user.id)]) {
             io.to(`user:${playerId}`).emit('room:matchStarted', {
               gameId: game.id,
@@ -682,6 +782,7 @@ function setupGameHandlers(socketServer) {
           }
         })
         .catch((error) => {
+          room.starting = false;
           console.error('[socket] room start failed:', error.message);
           socket.emit('room:error', { error: 'Could not start the friendly match.' });
           hostSocket.emit('room:error', { error: 'Could not start the friendly match.' });
@@ -819,6 +920,7 @@ function setupGameHandlers(socketServer) {
         game.disconnectTimers[mark] = null;
       }
       game.players[mark].socketId = socket.id;
+      game.players[mark].joinedBoard = true;
       game.lastActivity = Date.now();
       socket.join(`game:${game.id}`);
       socket.emit('game:rejoined', {
@@ -885,6 +987,7 @@ function setupGameHandlers(socketServer) {
       }
 
       game.board[cell] = mark;
+      game.players[mark].joinedBoard = true;
       game.moveCount += 1;
       game.lastActivity = Date.now();
 
@@ -1020,7 +1123,8 @@ function setupGameHandlers(socketServer) {
 
     for (let index = matchmakingQueue.length - 1; index >= 0; index -= 1) {
       const entry = matchmakingQueue[index];
-      const expired = now - entry.joinedAt > QUEUE_MAX_MS;
+      const maxWaitMs = entry.maxWaitMs || cachedTimings.queueMaxMs;
+      const expired = now - entry.joinedAt > maxWaitMs;
       if (expired || !socketIsLive(entry.socketId)) {
         matchmakingQueue.splice(index, 1);
         if (expired) {
@@ -1032,6 +1136,14 @@ function setupGameHandlers(socketServer) {
     }
 
     for (const [code, room] of rooms) {
+      if (room.hostDisconnectedAt) {
+        const fallbackId = presence.socketsFor(room.hostUserId).find((id) => socketIsLive(id));
+        if (fallbackId) {
+          room.hostSocketId = fallbackId;
+          room.hostDisconnectedAt = null;
+          io.sockets.sockets.get(fallbackId)?.join(`room:${code}`);
+        }
+      }
       const emptyTooLong =
         room.hostDisconnectedAt && now - room.hostDisconnectedAt > 60_000;
       if (emptyTooLong || now - room.createdAt > 5 * 60_000) {

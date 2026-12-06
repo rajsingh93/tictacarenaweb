@@ -3,6 +3,7 @@
 const { admin, one, many, rpc, count } = require('../../utils/db');
 const { ApiError } = require('../../utils/ApiError');
 const { cleanText, cleanMultiline } = require('../../utils/sanitize');
+const { rankTitleForScore } = require('../../utils/rank');
 const {
   MAX_PAGE,
   toId,
@@ -44,8 +45,8 @@ const TOURNAMENT_COLUMNS =
 
 const MATCH_COLUMNS =
   'id, game_key, mode, result, status, duration_seconds, created_at, void_reason, voided_at, ' +
-  'player1:users!matches_player1_id_fkey(id, username, avatar_emoji, avatar_url, level, rank_title), ' +
-  'player2:users!matches_player2_id_fkey(id, username, avatar_emoji, avatar_url, level, rank_title)';
+  'player1:users!matches_player1_id_fkey(id, username, avatar_emoji, avatar_url, level, score, rank_title), ' +
+  'player2:users!matches_player2_id_fkey(id, username, avatar_emoji, avatar_url, level, score, rank_title)';
 
 // Rows come back from select('*') in some admin queries; never hand a secret to
 // the console.
@@ -65,6 +66,9 @@ function safeUser(row) {
   const out = {};
   for (const [key, value] of Object.entries(row)) {
     if (!PRIVATE_USER_FIELDS.has(key)) out[key] = value;
+  }
+  if ('rank_title' in out || out.score !== undefined) {
+    out.rank_title = rankTitleForScore(out.score, out.rank_title);
   }
   return out;
 }

@@ -1,6 +1,7 @@
 'use strict';
 
 const { admin, count, many } = require('../utils/db');
+const { rankTitleForScore } = require('../utils/rank');
 
 let statsCache = null;
 let statsCacheExpiry = 0;
@@ -44,7 +45,15 @@ async function publicStats() {
         )
       ]);
 
-      statsCache = { players, matches, online, topPlayers };
+      statsCache = {
+        players,
+        matches,
+        online,
+        topPlayers: topPlayers.map((player) => ({
+          ...player,
+          rank_title: rankTitleForScore(player.score, player.rank_title)
+        }))
+      };
       statsCacheExpiry = Date.now() + STATS_TTL_MS;
       return statsCache;
     } finally {

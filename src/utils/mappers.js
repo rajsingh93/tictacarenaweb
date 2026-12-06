@@ -1,11 +1,13 @@
 'use strict';
 
+const { rankTitleForScore } = require('./rank');
+
 const SESSION_USER_COLUMNS =
   'id, username, email, avatar_url, avatar_emoji, bio, level, xp, xp_to_next, coins, wins, losses, draws, score, rank_title, is_admin, is_verified, email_verified, is_online, last_seen, last_login_date, login_streak, created_at';
 const PUBLIC_USER_COLUMNS =
   'id, username, avatar_url, avatar_emoji, bio, level, xp, xp_to_next, wins, losses, draws, score, rank_title, is_admin, is_verified, is_online, last_seen, created_at';
-const FRIEND_COLUMNS = 'id, username, avatar_url, avatar_emoji, level, rank_title, is_online, last_seen, last_login_date';
-const SEARCH_COLUMNS = 'id, username, avatar_url, avatar_emoji, level, rank_title';
+const FRIEND_COLUMNS = 'id, username, avatar_url, avatar_emoji, level, score, rank_title, is_online, last_seen, last_login_date';
+const SEARCH_COLUMNS = 'id, username, avatar_url, avatar_emoji, level, score, rank_title';
 const CHAT_FRIEND_COLUMNS = 'id, username, avatar_url, avatar_emoji, is_online';
 
 const ADMIN_USER_COLUMNS =
@@ -43,7 +45,7 @@ function sessionUser(user) {
     losses: user.losses,
     draws: user.draws,
     score: user.score,
-    rank_title: user.rank_title,
+    rank_title: rankTitleForScore(user.score, user.rank_title),
     is_admin: Boolean(user.is_admin),
     is_verified: Boolean(user.is_verified),
     email_verified: Boolean(user.email_verified),
@@ -70,7 +72,7 @@ function publicPlayer(user, { includeCoins = false } = {}) {
     losses: user.losses,
     draws: user.draws,
     score: user.score,
-    rank_title: user.rank_title,
+    rank_title: rankTitleForScore(user.score, user.rank_title),
     is_admin: Boolean(user.is_admin),
     is_verified: Boolean(user.is_verified),
     is_online: Boolean(user.is_online),
@@ -89,7 +91,7 @@ function friendCard(user) {
     avatar_url: user.avatar_url,
     avatar_emoji: user.avatar_emoji,
     level: user.level,
-    rank_title: user.rank_title,
+    rank_title: rankTitleForScore(user.score, user.rank_title),
     is_online: Boolean(user.is_online),
     last_seen: user.last_seen,
     last_login_date: user.last_login_date
@@ -104,7 +106,7 @@ function searchCard(user) {
     avatar_url: user.avatar_url,
     avatar_emoji: user.avatar_emoji,
     level: user.level,
-    rank_title: user.rank_title
+    rank_title: rankTitleForScore(user.score, user.rank_title)
   };
 }
 
@@ -127,7 +129,7 @@ function ladderEntry(player) {
     avatar_url: player.avatar_url,
     avatar_emoji: player.avatar_emoji,
     level: player.level,
-    rank_title: player.rank_title,
+    rank_title: rankTitleForScore(player.score, player.rank_title),
     wins: player.wins,
     losses: player.losses,
     draws: player.draws,
@@ -144,7 +146,7 @@ function ladderSelf(user) {
     avatar_url: user.avatar_url,
     avatar_emoji: user.avatar_emoji,
     level: user.level,
-    rank_title: user.rank_title,
+    rank_title: rankTitleForScore(user.score, user.rank_title),
     wins: user.wins,
     losses: user.losses,
     draws: user.draws,
@@ -252,7 +254,7 @@ function adminUserCard(user) {
     avatar_url: user.avatar_url,
     avatar_emoji: user.avatar_emoji,
     level: user.level,
-    rank_title: user.rank_title,
+    rank_title: rankTitleForScore(user.score, user.rank_title),
     wins: user.wins,
     losses: user.losses,
     draws: user.draws,

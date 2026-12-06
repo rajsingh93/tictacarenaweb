@@ -5,6 +5,7 @@ const { ApiError } = require('../utils/ApiError');
 const { cleanText, cleanMultiline } = require('../utils/sanitize');
 const leaderboardService = require('./leaderboard.service');
 const chatService = require('./chat.service');
+const notificationService = require('./notification.service');
 
 const TOURNAMENT_STATUSES = ['draft', 'open', 'live', 'completed', 'cancelled'];
 const TOURNAMENT_FORMATS = ['single_elimination', 'round_robin', 'swiss'];
@@ -153,7 +154,7 @@ async function worldChat({ limit = 50 } = {}) {
     admin
       .from('world_chat_messages')
       .select(
-        'id, message, created_at, player:users!world_chat_messages_sender_id_fkey(id, username, avatar_url, avatar_emoji, level, rank_title)'
+        'id, message, created_at, player:users!world_chat_messages_sender_id_fkey(id, username, avatar_url, avatar_emoji, level, score, rank_title)'
       )
       .order('id', { ascending: false })
       .limit(safeLimit),

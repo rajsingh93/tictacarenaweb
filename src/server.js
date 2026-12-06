@@ -7,6 +7,7 @@ const { createApp } = require('./app');
 const { createSocketServer } = require('./socket');
 const { start: startEventLoopMonitor, stop: stopEventLoopMonitor } = require('./utils/eventLoop');
 const adminSystem = require('./services/adminSystem.service');
+const settingsService = require('./services/settings.service');
 
 let jobTimer = null;
 
@@ -33,6 +34,7 @@ server.headersTimeout = 66000;
 
 server.listen(env.port, HOST, () => {
   startEventLoopMonitor();
+  settingsService.game().catch(() => {});
 
   jobTimer = setInterval(() => {
     adminSystem.runDueJobs().catch((error) => {
