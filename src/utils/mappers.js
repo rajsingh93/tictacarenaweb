@@ -4,8 +4,10 @@ const { rankTitleForScore } = require('./rank');
 
 const SESSION_USER_COLUMNS =
   'id, username, email, avatar_url, avatar_emoji, bio, level, xp, xp_to_next, coins, wins, losses, draws, score, rank_title, is_admin, is_verified, email_verified, is_online, last_seen, last_login_date, login_streak, created_at';
+// XP progress is private: public profiles only expose the level reached. The
+// own account still gets xp/xp_to_next from SESSION_USER_COLUMNS.
 const PUBLIC_USER_COLUMNS =
-  'id, username, avatar_url, avatar_emoji, bio, level, xp, xp_to_next, wins, losses, draws, score, rank_title, is_admin, is_verified, is_online, last_seen, created_at';
+  'id, username, avatar_url, avatar_emoji, bio, level, wins, losses, draws, score, rank_title, is_admin, is_verified, is_online, last_seen, created_at';
 const FRIEND_COLUMNS = 'id, username, avatar_url, avatar_emoji, level, score, rank_title, is_online, last_seen, last_login_date';
 const SEARCH_COLUMNS = 'id, username, avatar_url, avatar_emoji, level, score, rank_title';
 const CHAT_FRIEND_COLUMNS = 'id, username, avatar_url, avatar_emoji, is_online';
@@ -66,8 +68,6 @@ function publicPlayer(user, { includeCoins = false } = {}) {
     avatar_emoji: user.avatar_emoji,
     bio: user.bio,
     level: user.level,
-    xp: user.xp,
-    xp_to_next: user.xp_to_next,
     wins: user.wins,
     losses: user.losses,
     draws: user.draws,
@@ -206,8 +206,8 @@ function shopItem(item, purchase) {
   };
 }
 
-function notificationView(row) {
-  return {
+function notificationView(row, { includeActionData = true } = {}) {
+  const view = {
     id: row.id,
     type: row.type,
     title: row.title,
@@ -215,9 +215,12 @@ function notificationView(row) {
     reward_coins: row.reward_coins || 0,
     reward_claimed: Boolean(row.reward_claimed),
     unread: !row.is_read,
-    action_data: row.action_data || null,
     created_at: row.created_at
   };
+  // Only the mailbox renders sender/subject details; other inboxes ask for the
+  // slim shape so the JSON is not built and shipped for nothing.
+  if (includeActionData) view.action_data = row.action_data || null;
+  return view;
 }
 
 function achievementView(achievement, { progress, percent, unlocked, claimed }) {
@@ -234,6 +237,60 @@ function achievementView(achievement, { progress, percent, unlocked, claimed }) 
     percent,
     unlocked,
     claimed
+  };
+}
+
+/**
+ * Another player's achievements are informational only: the reward value and
+ * whether they have claimed it are private account details.
+ */
+function publicAchievementView(item) {
+  return {
+    name: item.name,
+    description: item.description,
+    tier: item.tier,
+    target: item.target,
+    progress: item.progress,
+    percent: item.percent,
+    unlocked: item.unlocked
+  };
+}
+
+/** The dashboard only previews a couple of milestones, so it gets a digest. */
+function achievementDigest(item) {
+  return {
+    name: item.name,
+    description: item.description,
+    progress: item.progress,
+    target: item.target,
+    percent: item.percent,
+    unlocked: item.unlocked,
+    claimed: item.claimed
+  };
+}
+
+function chatListEntry(chat) {
+  return {
+    id: chat.id,
+    username: chat.username,
+    avatar_url: chat.avatar_url,
+    avatar_emoji: chat.avatar_emoji,
+    is_online: Boolean(chat.is_online),
+    last_message: chat.last_message,
+    last_message_time: chat.last_message_time,
+    unread_count: Number(chat.unread_count) || 0
+  };
+}
+
+/** The dispute list only labels the disputed match; scoring data stays out. */
+function disputedMatch(match, viewerId) {
+  const summary = matchSummary(match, viewerId);
+  return {
+    id: summary.id,
+    mode: summary.mode,
+    my_result: summary.my_result,
+    opponent_name: summary.opponent_name,
+    created_at: summary.created_at
   };
 }
 
@@ -290,6 +347,10 @@ module.exports = {
   shopItem,
   notificationView,
   achievementView,
+  publicAchievementView,
+  achievementDigest,
+  chatListEntry,
+  disputedMatch,
   settingsView,
   adminUserCard,
   adminUserDetail

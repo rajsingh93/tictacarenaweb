@@ -14,12 +14,25 @@ async function dashboard(req, res) {
   res.json(await userService.dashboard(req.user));
 }
 
+// The player page renders the public profile and its achievements together;
+// `?include=achievements` lets it do that in one round trip.
+function wantsAchievements(req) {
+  return String(req.query.include || '')
+    .split(',')
+    .map((part) => part.trim())
+    .includes('achievements');
+}
+
 async function profile(req, res) {
-  res.json(await userService.profile(req.user, req.params.id));
+  res.json(await userService.profile(req.user, req.params.id, { includeAchievements: wantsAchievements(req) }));
 }
 
 async function profileByUsername(req, res) {
-  res.json(await userService.profileByUsername(req.user, req.params.username));
+  res.json(
+    await userService.profileByUsername(req.user, req.params.username, {
+      includeAchievements: wantsAchievements(req)
+    })
+  );
 }
 
 async function achievements(req, res) {

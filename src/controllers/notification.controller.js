@@ -6,7 +6,9 @@ const { invalidateUserCache } = require('../middleware/auth');
 async function list(req, res) {
   res.json(
     await notificationService.list(req.user.id, req.query.category, req.query.limit, req.query.offset, {
-      withUnread: req.query.withUnread === '1'
+      withUnread: req.query.withUnread === '1',
+      rewardOnly: req.query.reward === '1',
+      slim: req.query.slim === '1'
     })
   );
 }

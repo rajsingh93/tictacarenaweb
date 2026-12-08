@@ -231,7 +231,24 @@ async function createShopItem(actor, req, input, file) {
   await audit.record(actor, 'shop.item.create', {
     targetType: 'shop_item',
     targetId: result?.avatar?.id,
-    details: { name: result?.avatar?.name, price: result?.avatar?.price },
+    details: { name: result?.avatar?.name, price: result?.avatar?.price, is_active: result?.avatar?.is_active },
+    req
+  });
+  return result;
+}
+
+async function updateShopItem(actor, req, id, input, file) {
+  const result = await adminService.updateAvatar(toId(id, 'item'), input, file);
+  await audit.record(actor, 'shop.item.update', {
+    targetType: 'shop_item',
+    targetId: result?.avatar?.id || id,
+    details: {
+      name: result?.avatar?.name,
+      price: result?.avatar?.price,
+      type: result?.avatar?.type,
+      rarity: result?.avatar?.rarity,
+      is_active: result?.avatar?.is_active
+    },
     req
   });
   return result;
@@ -593,6 +610,7 @@ module.exports = {
   suspiciousTransactions,
   shopItems,
   createShopItem,
+  updateShopItem,
   deleteShopItem,
   ladder,
   listSnapshots,

@@ -132,7 +132,7 @@ async function orders(user, limit = 20) {
   const rows = await many(
     admin
       .from('topup_orders')
-      .select('id, coins, price_cents, payment_method, status, created_at, completed_at')
+      .select('coins, price_cents, payment_method, status, created_at')
       .eq('user_id', user.id)
       .order('created_at', { ascending: false })
       .limit(Math.min(Math.max(Number(limit) || 20, 1), 50)),
@@ -140,13 +140,11 @@ async function orders(user, limit = 20) {
   );
   return {
     orders: rows.map((row) => ({
-      id: row.id,
       coins: row.coins,
       price: priceLabel(row.price_cents),
       payment_method: row.payment_method,
       status: row.status,
-      created_at: row.created_at,
-      completed_at: row.completed_at
+      created_at: row.created_at
     }))
   };
 }

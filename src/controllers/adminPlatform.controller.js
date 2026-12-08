@@ -202,6 +202,10 @@ async function createShopItem(req, res) {
   res.status(201).json(await economy.createShopItem(req.user, req, req.body, req.file));
 }
 
+async function updateShopItem(req, res) {
+  res.json(await economy.updateShopItem(req.user, req, req.params.id, req.body, req.file));
+}
+
 async function deleteShopItem(req, res) {
   res.json(await economy.deleteShopItem(req.user, req, req.params.id));
 }
@@ -227,7 +231,9 @@ async function worldChat(req, res) {
 }
 
 async function deleteWorldMessage(req, res) {
-  res.json(await economy.deleteWorldMessage(req.user, req, req.params.id));
+  const result = await economy.deleteWorldMessage(req.user, req, req.params.id);
+  req.app.get('io')?.emit('worldchat:deleted', { id: Number(req.params.id) });
+  res.json(result);
 }
 
 async function reports(req, res) {
@@ -563,6 +569,7 @@ module.exports = {
   suspiciousTransactions,
   shopItems,
   createShopItem,
+  updateShopItem,
   deleteShopItem,
   ladder,
   leaderboardSnapshots,

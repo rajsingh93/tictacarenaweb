@@ -2,7 +2,7 @@
 
 const { admin, one, many, rpc } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
-const { achievementView } = require('../utils/mappers');
+const { achievementView, publicAchievementView, achievementDigest } = require('../utils/mappers');
 
 let cachedAchievements = null;
 let achievementsExpireAt = 0;
@@ -44,9 +44,32 @@ function isUnlocked(metrics, achievement) {
   return raw >= achievement.target;
 }
 
-async function list(user) {
+function preview(items, limit) {
+  // Same ordering the dashboard used to compute client-side: claimable rewards
+  // first, then the milestones closest to completion.
+  const claimable = items.filter((item) => item.unlocked && !item.claimed);
+  const inProgress = items
+    .filter((item) => !item.unlocked)
+    .sort((a, b) => (b.percent || 0) - (a.percent || 0));
+  const picks = [...claimable, ...inProgress].slice(0, limit);
+  // Everything claimed: send one row so the dashboard can tell "all done"
+  // apart from "no achievements at all".
+  return picks.length ? picks : items.slice(0, 1);
+}
+
+/**
+ * @param {object} user             owner of the progress being read
+ * @param {object} [options]
+ * @param {boolean} [options.publicView] another player is viewing: drop
+ *        claim state and reward values, which are private account details
+ * @param {number} [options.limit]  return only the first N milestones (dashboard)
+ * @param {boolean} [options.compact] return the dashboard digest fields only
+ */
+async function list(user, { publicView = false, limit = 0, compact = false } = {}) {
   if (!(await require('./featureFlag.service').enabled('achievements'))) {
-    return { achievements: [], claimed: 0, unlocked: 0, disabled: true };
+    return publicView
+      ? { achievements: [], unlocked: 0, disabled: true }
+      : { achievements: [], claimed: 0, unlocked: 0, disabled: true };
   }
   const [achievements, claimed, metrics] = await Promise.all([
     getCachedAchievements(),
@@ -58,7 +81,7 @@ async function list(user) {
   ]);
 
   const claimedIds = new Set(claimed.map((row) => String(row.achievement_id)));
-  const items = achievements.map((achievement) => {
+  let items = achievements.map((achievement) => {
     const progress = metricValue(metrics, achievement);
     const unlocked = isUnlocked(metrics, achievement);
     return achievementView(achievement, {
@@ -69,10 +92,19 @@ async function list(user) {
     });
   });
 
+  const unlocked = items.filter((item) => item.unlocked).length;
+  if (limit > 0) items = preview(items, limit);
+
+  if (publicView) {
+    return { achievements: items.map(publicAchievementView), unlocked };
+  }
+  if (compact) {
+    return { achievements: items.map(achievementDigest), claimed: items.filter((item) => item.claimed).length, unlocked };
+  }
   return {
     achievements: items,
     claimed: items.filter((item) => item.claimed).length,
-    unlocked: items.filter((item) => item.unlocked).length
+    unlocked
   };
 }
 

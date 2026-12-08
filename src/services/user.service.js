@@ -22,12 +22,32 @@ const { cleanText } = require('../utils/sanitize');
 const SETTINGS_COLUMNS =
   'sound, music, haptics, auto_rematch, profile_visibility, who_can_message, block_invites, push_notifications, match_invites, rewards, friend_activity, language';
 
+// Mirrors the column defaults in the schema. A missing row is served from
+// here, so reading settings never writes to the database.
+const SETTINGS_DEFAULTS = Object.freeze({
+  sound: true,
+  music: false,
+  haptics: true,
+  auto_rematch: false,
+  profile_visibility: 'Everyone',
+  who_can_message: 'Friends Only',
+  block_invites: true,
+  push_notifications: true,
+  match_invites: true,
+  rewards: true,
+  friend_activity: false,
+  language: 'English'
+});
+
 const EQUIPPED_CACHE = new Map();
 const EQUIPPED_CACHE_TTL = 30 * 1000;
 const EQUIPPED_PROMISES = new Map();
 const SETTINGS_CACHE = new Map();
 const SETTINGS_CACHE_TTL = 30 * 1000;
 const SETTINGS_PROMISES = new Map();
+const VISIBILITY_CACHE = new Map();
+const VISIBILITY_CACHE_TTL = 15 * 1000;
+const VISIBILITY_DEFAULT = 'Everyone';
 
 function invalidateEquippedCache(userId) {
   if (userId) {
@@ -40,7 +60,30 @@ function invalidateSettingsCache(userId) {
   if (userId) {
     SETTINGS_CACHE.delete(String(userId));
     SETTINGS_PROMISES.delete(String(userId));
+    VISIBILITY_CACHE.delete(String(userId));
   }
+}
+
+/**
+ * The public profile gate only needs one column. Reading the whole settings
+ * row (and creating it on first view) is unnecessary work for every profile
+ * view and every profile-scoped achievements request.
+ */
+async function profileVisibility(userId) {
+  const key = String(userId);
+  const cached = VISIBILITY_CACHE.get(key);
+  if (cached && Date.now() - cached.at < VISIBILITY_CACHE_TTL) return cached.value;
+  const row = await one(
+    admin.from('user_settings').select('profile_visibility').eq('user_id', userId).maybeSingle(),
+    'Could not load this profile'
+  );
+  const value = row?.profile_visibility || VISIBILITY_DEFAULT;
+  if (VISIBILITY_CACHE.size >= 1000) {
+    const oldest = VISIBILITY_CACHE.keys().next().value;
+    if (oldest !== undefined) VISIBILITY_CACHE.delete(oldest);
+  }
+  VISIBILITY_CACHE.set(key, { at: Date.now(), value });
+  return value;
 }
 
 async function equippedFor(userId) {
@@ -88,12 +131,9 @@ async function getSettings(userId) {
         admin.from('user_settings').select(SETTINGS_COLUMNS).eq('user_id', userId).maybeSingle(),
         'Could not load your settings'
       );
-      if (!row) {
-        row = await one(
-          admin.from('user_settings').upsert({ user_id: userId }, { onConflict: 'user_id' }).select(SETTINGS_COLUMNS).single(),
-          'Could not create your settings'
-        );
-      }
+      // Reads never create a row; a missing row means the schema defaults.
+      // The write path still upserts, so the row appears on the first update.
+      if (!row) row = { ...SETTINGS_DEFAULTS };
       if (SETTINGS_CACHE.size >= 1000) {
         const oldest = SETTINGS_CACHE.keys().next().value;
         if (oldest !== undefined) SETTINGS_CACHE.delete(oldest);
@@ -213,18 +253,21 @@ async function dashboard(user) {
     me(user),
     bannerService.activeBanners().catch(() => ({ banners: [] })),
     matchService.history(user, { limit: 1 }).catch(() => ({ matches: [] })),
-    achievementService.list(user).catch(() => ({ achievements: [] })),
-    leaderboardService.topPlayers('global', 5).catch(() => []),
-    // The dashboard previews a handful of friends and only counts vault items,
+    // The page previews two milestones, so it gets the same two the client
+    // would have picked, already trimmed to the fields it renders.
+    achievementService.list(user, { compact: true, limit: 2 }).catch(() => ({ achievements: [] })),
+    leaderboardService.topPlayers('global', 4).catch(() => []),
+    // The dashboard previews at most four friends and only counts vault items,
     // so it asks for the small payload instead of the full lists.
-    friendService.listFriends(user, { limit: 6 }).catch(() => ({ friends: [] })),
+    friendService.listFriends(user, { limit: 4 }).catch(() => ({ friends: [] })),
     shopService.vaultSummary(user).catch(() => ({ skins: 0, frames: 0 }))
   ]);
 
   return {
     user: meData.user,
     equipped: meData.equipped,
-    banners: bannersData.banners || [],
+    // The dashboard carousel renders the copy only, not banner ids or theming.
+    banners: (bannersData.banners || []).map(({ tag, title, sub }) => ({ tag, title, sub })),
     recentMatch: (recentMatchData.matches || [])[0] || null,
     achievements: achievementsData.achievements || [],
     leaderboard: topPlayersList || [],
@@ -238,56 +281,93 @@ async function dashboard(user) {
   };
 }
 
-async function profile(viewer, targetId) {
+async function assertProfileVisible(viewer, targetId) {
+  const relation = viewer?.id ? (await membership(viewer.id, targetId)) || 'none' : 'none';
+  if (relation === 'self' || relation === 'friends') return relation;
+
+  const visibility = await profileVisibility(targetId);
+  if (visibility === 'Private') {
+    throw ApiError.forbidden('PROFILE_PRIVATE', 'This profile is private');
+  }
+  if (visibility === 'Friends Only') {
+    throw ApiError.forbidden('PROFILE_FRIENDS_ONLY', 'Only friends can view this profile');
+  }
+  return relation;
+}
+
+async function profileFromRow(viewer, target, { includeAchievements = false } = {}) {
+  const relation = await assertProfileVisible(viewer, target.id);
+  const isSelf = relation === 'self';
+  const [equipped, achievementsData] = await Promise.all([
+    equippedFor(target.id),
+    includeAchievements
+      ? achievementService
+          .list({ id: Number(target.id) }, { publicView: true })
+          .catch(() => ({ achievements: [], unlocked: 0 }))
+      : Promise.resolve(null)
+  ]);
+
+  const payload = {
+    // Coins are only part of your own profile and come from the verified
+    // session account, so the users table is never queried for them here.
+    user: publicPlayer(isSelf ? { ...target, coins: viewer?.coins } : target, { includeCoins: isSelf }),
+    equipped,
+    friendship_status: relation,
+    is_self: isSelf
+  };
+
+  if (achievementsData) {
+    payload.achievements = {
+      items: achievementsData.achievements || [],
+      unlocked: Number(achievementsData.unlocked) || 0,
+      total: (achievementsData.achievements || []).length
+    };
+  }
+
+  return payload;
+}
+
+async function profile(viewer, targetId, { includeAchievements = false } = {}) {
   const id = Number(targetId);
   if (!Number.isInteger(id) || id <= 0) throw ApiError.badRequest('INVALID_USER', 'Invalid player id');
 
   const target = await one(
-    admin.from('users').select(`${PUBLIC_USER_COLUMNS}, coins`).eq('id', id).maybeSingle(),
+    admin.from('users').select(PUBLIC_USER_COLUMNS).eq('id', id).maybeSingle(),
     'Could not load this profile'
   );
   if (!target) throw ApiError.notFound('USER_NOT_FOUND', 'Player not found');
 
-  const relation = viewer?.id ? (await membership(viewer.id, id)) || 'none' : 'none';
-  const targetSettings = await getSettings(id);
-
-  if (relation !== 'self' && relation !== 'friends') {
-    if (targetSettings.profile_visibility === 'Private') {
-      throw ApiError.forbidden('PROFILE_PRIVATE', 'This profile is private');
-    }
-    if (targetSettings.profile_visibility === 'Friends Only') {
-      throw ApiError.forbidden('PROFILE_FRIENDS_ONLY', 'Only friends can view this profile');
-    }
-  }
-
-  const equipped = await equippedFor(id);
-
-  return {
-    user: publicPlayer(target, { includeCoins: relation === 'self' }),
-    equipped,
-    friendship_status: relation,
-    is_self: relation === 'self'
-  };
+  return profileFromRow(viewer, target, { includeAchievements });
 }
 
-async function profileByUsername(viewer, username) {
+async function profileByUsername(viewer, username, { includeAchievements = false } = {}) {
   const clean = cleanText(username, 30).trim();
   if (!clean) throw ApiError.badRequest('INVALID_USERNAME', 'Invalid username');
   const escaped = clean.replace(/[\\%_]/g, '\\$&');
 
   const target = await one(
-    admin.from('users').select('id').ilike('username', escaped).maybeSingle(),
+    admin.from('users').select(PUBLIC_USER_COLUMNS).ilike('username', escaped).maybeSingle(),
     'Could not look up player by username'
   );
   if (!target) throw ApiError.notFound('USER_NOT_FOUND', 'Player not found');
 
-  return profile(viewer, target.id);
+  return profileFromRow(viewer, target, { includeAchievements });
 }
 
 async function publicAchievements(viewer, targetId) {
+  const id = Number(targetId);
+  if (!Number.isInteger(id) || id <= 0) throw ApiError.badRequest('INVALID_USER', 'Invalid player id');
 
-  await profile(viewer, targetId);
-  return achievementService.list({ id: Number(targetId) });
+  // The profile response is not needed here; check existence and visibility
+  // instead of rebuilding the whole profile (and its equipment query).
+  const target = await one(
+    admin.from('users').select('id').eq('id', id).maybeSingle(),
+    'Could not load this profile'
+  );
+  if (!target) throw ApiError.notFound('USER_NOT_FOUND', 'Player not found');
+  await assertProfileVisible(viewer, id);
+
+  return achievementService.list({ id }, { publicView: true });
 }
 
 const USERNAME_RE = /^[a-zA-Z0-9_ ]{3,20}$/;
@@ -471,7 +551,7 @@ async function transactions(userId, limit = 30) {
   const rows = await many(
     admin
       .from('coin_transactions')
-      .select('id, amount, type, description, created_at')
+      .select('amount, type, description, created_at')
       .eq('user_id', userId)
       .order('created_at', { ascending: false })
       .limit(Math.min(Math.max(Number(limit) || 30, 1), 100)),

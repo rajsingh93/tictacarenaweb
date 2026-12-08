@@ -18,7 +18,7 @@ function categoryFilter(query, category) {
 const INBOX_LIMIT = 20;
 const INBOX_MAX = 100;
 
-async function list(userId, category, limit, offset, { withUnread = false } = {}) {
+async function list(userId, category, limit, offset, { withUnread = false, rewardOnly = false, slim = false } = {}) {
   const size = Math.min(Math.max(Number(limit) || INBOX_LIMIT, 1), INBOX_MAX);
   const start = Math.max(Number(offset) || 0, 0);
   const base = admin
@@ -30,10 +30,16 @@ async function list(userId, category, limit, offset, { withUnread = false } = {}
     .order('id', { ascending: false })
     .range(start, start + size);
 
-  const rows = await many(categoryFilter(base, category), 'Could not load notifications');
+  // The vault only lists mail carrying a reward; filtering server-side keeps
+  // plain announcements out of the page and out of the payload.
+  const filtered = categoryFilter(base, category);
+  const rows = await many(
+    rewardOnly ? filtered.gt('reward_coins', 0) : filtered,
+    'Could not load notifications'
+  );
   const page = rows.slice(0, size);
   const payload = {
-    notifications: page.map(toRow),
+    notifications: page.map((row) => notificationView(row, { includeActionData: !slim })),
     hasMore: rows.length > size,
     limit: size,
     offset: start

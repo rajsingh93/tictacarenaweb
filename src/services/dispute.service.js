@@ -3,13 +3,13 @@
 const { admin, one, many } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
 const { cleanText, cleanMultiline } = require('../utils/sanitize');
-const { matchSummary } = require('../utils/mappers');
+const { disputedMatch } = require('../utils/mappers');
 
-const MATCH_COLUMNS =
-  'id, mode, status, result, winner_id, player1_id, player2_id, duration_seconds, xp_p1, xp_p2, coins_p1, coins_p2, created_at';
+// The dispute list labels the match only: it needs the result and opponent.
+const MATCH_COLUMNS = 'id, mode, result, winner_id, player1_id, player2_id, created_at';
 
 const DISPUTE_COLUMNS =
-  'id, match_id, reason, details, evidence_url, status, resolution, resolved_at, created_at, updated_at';
+  'id, match_id, reason, details, evidence_url, status, resolution, created_at';
 
 function parseMatchId(value) {
   const id = Number(value);
@@ -38,8 +38,8 @@ async function listMine(user) {
       .from('matches')
       .select(
         `${MATCH_COLUMNS}, ` +
-          'player1:users!matches_player1_id_fkey(id, username, avatar_url, avatar_emoji), ' +
-          'player2:users!matches_player2_id_fkey(id, username, avatar_url, avatar_emoji)'
+          'player1:users!matches_player1_id_fkey(id, username), ' +
+          'player2:users!matches_player2_id_fkey(id, username)'
       )
       .in('id', matchIds),
     'Could not load the disputed matches'
@@ -51,7 +51,7 @@ async function listMine(user) {
       const match = byId.get(String(dispute.match_id));
       return {
         ...dispute,
-        match: match ? matchSummary(match, user.id) : null
+        match: match ? disputedMatch(match, user.id) : null
       };
     })
   };

@@ -9,7 +9,7 @@ async function items(req, res) {
 }
 
 async function owned(req, res) {
-  res.json(await shopService.owned(req.user));
+  res.json(await shopService.owned(req.user, { summary: req.query.summary === '1' }));
 }
 
 async function buy(req, res) {

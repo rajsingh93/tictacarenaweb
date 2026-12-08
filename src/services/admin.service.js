@@ -44,7 +44,9 @@ async function serverHealth() {
 const USER_COLUMNS = `${ADMIN_USER_COLUMNS}, is_bot`;
 const SETTINGS_COLUMNS =
   'sound, music, haptics, auto_rematch, profile_visibility, who_can_message, block_invites, push_notifications, match_invites, rewards, friend_activity, language';
-const AVATAR_COLUMNS = 'id, name, image_url, price, rarity, type, emoji';
+const AVATAR_COLUMNS = 'id, name, image_url, price, rarity, type, emoji, is_active, created_at';
+const SHOP_TYPES = new Set(['avatar', 'frame', 'skin', 'effect']);
+const SHOP_RARITIES = new Set(['common', 'rare', 'epic', 'legendary']);
 
 async function userById(id) {
   const user = await one(
@@ -128,8 +130,9 @@ async function avatars() {
   const rows = await many(
     admin
       .from('avatars')
-      .select('id, name, image_url, price, rarity, type, emoji, purchased_avatars(count)')
-      .order('created_at', { ascending: false }),
+      .select(`${AVATAR_COLUMNS}, purchased_avatars(count)`)
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false }),
     'Could not load shop items'
   );
   return {
@@ -141,6 +144,8 @@ async function avatars() {
       rarity: row.rarity,
       type: row.type,
       emoji: row.emoji,
+      is_active: row.is_active !== false,
+      created_at: row.created_at,
       purchase_count: Array.isArray(row.purchased_avatars)
         ? Number(row.purchased_avatars[0]?.count || 0)
         : 0
@@ -148,16 +153,67 @@ async function avatars() {
   };
 }
 
-async function createAvatar(input, file) {
-  const name = cleanText(input.name, 50);
-  if (!name) throw ApiError.badRequest('NAME_REQUIRED', 'Item name is required');
-  const price = Number(input.price);
-  if (!Number.isInteger(price) || price < 0) {
-    throw ApiError.badRequest('INVALID_PRICE', 'Price must be a non-negative number');
+function parseActiveFlag(value, fallback = true) {
+  if (value === undefined || value === null || value === '') return fallback;
+  if (typeof value === 'boolean') return value;
+  const normalized = String(value).trim().toLowerCase();
+  if (['false', '0', 'off', 'no'].includes(normalized)) return false;
+  if (['true', '1', 'on', 'yes'].includes(normalized)) return true;
+  return fallback;
+}
+
+function normalizeShopInput(input = {}, { partial = false } = {}) {
+  const out = {};
+  if (!partial || input.name !== undefined) {
+    const name = cleanText(input.name, 50);
+    if (!name) throw ApiError.badRequest('NAME_REQUIRED', 'Item name is required');
+    out.name = name;
   }
-  const type = ['avatar', 'frame', 'skin', 'effect'].includes(input.type) ? input.type : 'avatar';
-  const rarity = ['common', 'rare', 'epic', 'legendary'].includes(input.rarity) ? input.rarity : 'common';
-  const emoji = cleanText(input.emoji, 8) || '🎨';
+  if (!partial || input.price !== undefined) {
+    const rawPrice = input.price;
+    if (rawPrice === '' || rawPrice === null || rawPrice === undefined) {
+      throw ApiError.badRequest('INVALID_PRICE', 'Price must be a whole number from 0 to 10,000,000');
+    }
+    const price = Number(rawPrice);
+    if (!Number.isInteger(price) || price < 0 || price > 10000000) {
+      throw ApiError.badRequest('INVALID_PRICE', 'Price must be a whole number from 0 to 10,000,000');
+    }
+    out.price = price;
+  }
+  if (!partial || input.type !== undefined) {
+    const rawType = String(input.type || '').trim().toLowerCase();
+    if (partial && input.type !== undefined && !SHOP_TYPES.has(rawType)) {
+      throw ApiError.badRequest('INVALID_TYPE', 'Choose avatar, frame, skin, or effect');
+    }
+    out.type = SHOP_TYPES.has(rawType) ? rawType : 'avatar';
+  }
+  if (!partial || input.rarity !== undefined) {
+    const rawRarity = String(input.rarity || '').trim().toLowerCase();
+    if (partial && input.rarity !== undefined && !SHOP_RARITIES.has(rawRarity)) {
+      throw ApiError.badRequest('INVALID_RARITY', 'Choose common, rare, epic, or legendary');
+    }
+    out.rarity = SHOP_RARITIES.has(rawRarity) ? rawRarity : 'common';
+  }
+  if (!partial || input.emoji !== undefined) {
+    out.emoji = cleanText(input.emoji, 8) || '🎨';
+  }
+  if (!partial || input.is_active !== undefined) {
+    out.is_active = parseActiveFlag(input.is_active, true);
+  }
+  return out;
+}
+
+async function ensureUniqueAvatarName(name, excludeId = null) {
+  const escaped = String(name).replace(/[%_\\]/g, '\\$&');
+  let query = admin.from('avatars').select('id').ilike('name', escaped);
+  if (excludeId) query = query.neq('id', excludeId);
+  const existing = await one(query.maybeSingle(), 'Could not check the item name');
+  if (existing) throw ApiError.conflict('ITEM_EXISTS', 'An item with that name already exists');
+}
+
+async function createAvatar(input = {}, file = null) {
+  const fields = normalizeShopInput(input, { partial: false });
+  await ensureUniqueAvatarName(fields.name);
 
   let imageUrl = '';
   let cloudinaryId = null;
@@ -167,16 +223,10 @@ async function createAvatar(input, file) {
     cloudinaryId = uploaded.public_id;
   }
 
-  const existing = await one(
-    admin.from('avatars').select('id').eq('name', name).maybeSingle(),
-    'Could not check the item name'
-  );
-  if (existing) throw ApiError.conflict('ITEM_EXISTS', 'An item with that name already exists');
-
   const row = await one(
     admin
       .from('avatars')
-      .insert({ name, image_url: imageUrl, cloudinary_id: cloudinaryId, price, rarity, type, emoji })
+      .insert({ ...fields, image_url: imageUrl, cloudinary_id: cloudinaryId })
       .select(AVATAR_COLUMNS)
       .single(),
     'Could not create the item'
@@ -185,15 +235,54 @@ async function createAvatar(input, file) {
   return { message: 'Item created', avatar: row };
 }
 
+async function updateAvatar(id, input = {}, file = null) {
+  const item = await one(
+    admin.from('avatars').select(`${AVATAR_COLUMNS}, cloudinary_id`).eq('id', id).maybeSingle(),
+    'Could not load the item'
+  );
+  if (!item) throw ApiError.notFound('ITEM_NOT_FOUND', 'Item not found');
+
+  const patch = normalizeShopInput(input, { partial: true });
+  if (patch.name && patch.name.toLowerCase() !== String(item.name || '').toLowerCase()) {
+    await ensureUniqueAvatarName(patch.name, item.id);
+  }
+
+  let oldCloudinaryId = null;
+  if (file) {
+    const uploaded = await uploadService.uploadImage(file, { folder: 'tictacarena/avatars' });
+    patch.image_url = uploaded.url;
+    patch.cloudinary_id = uploaded.public_id;
+    oldCloudinaryId = item.cloudinary_id || null;
+  } else if (parseActiveFlag(input.remove_image, false)) {
+    patch.image_url = '';
+    patch.cloudinary_id = null;
+    oldCloudinaryId = item.cloudinary_id || null;
+  }
+
+  if (!Object.keys(patch).length) {
+    throw ApiError.badRequest('NO_CHANGES', 'Provide at least one field to update');
+  }
+
+  const row = await one(
+    admin.from('avatars').update(patch).eq('id', item.id).select(AVATAR_COLUMNS).single(),
+    'Could not update the shop item'
+  );
+  require('./shop.service').invalidateCache();
+  if (oldCloudinaryId) {
+    await uploadService.destroy(oldCloudinaryId).catch(() => {});
+  }
+  return { message: 'Shop item updated', avatar: row };
+}
+
 async function deleteAvatar(id) {
   const item = await one(
     admin.from('avatars').select(`${AVATAR_COLUMNS}, cloudinary_id`).eq('id', id).maybeSingle(),
     'Could not load the item'
   );
   if (!item) throw ApiError.notFound('ITEM_NOT_FOUND', 'Item not found');
-  await admin.from('avatars').delete().eq('id', item.id);
+  await one(admin.from('avatars').delete().eq('id', item.id).select('id'), 'Could not delete the item');
   require('./shop.service').invalidateCache();
-  if (item.cloudinary_id) await uploadService.destroy(item.cloudinary_id);
+  if (item.cloudinary_id) await uploadService.destroy(item.cloudinary_id).catch(() => {});
   return { message: 'Item deleted' };
 }
 
@@ -203,5 +292,6 @@ module.exports = {
   notifyUser,
   avatars,
   createAvatar,
+  updateAvatar,
   deleteAvatar
 };

@@ -31,35 +31,43 @@ const STATIC_PAGES = [
 const STATIC_PAGE_DEFAULTS = {
   home: {
     title: 'TicTacArena — Competitive Online Multiplayer Tic-Tac-Toe',
-    description: 'Play fast, competitive multiplayer Tic-Tac-Toe online. Climb ranked ladders, compete in real-time matches, challenge friends, and earn rewards on TicTacArena.'
+    description: 'Play fast, competitive multiplayer Tic-Tac-Toe online. Climb ranked ladders, compete in real-time matches, challenge friends, and earn rewards on TicTacArena.',
+    ogImage: '/assets/images/seo/tic-tac-toe-online.jpg'
   },
   rules: {
     title: 'Tic-Tac-Toe Rules & How to Play — Winning Strategy Guide | TicTacArena',
-    description: 'Learn official Tic-Tac-Toe rules, 3x3 grid mechanics, winning conditions, draw outcomes, turn timers, and expert strategies for competitive online play.'
+    description: 'Learn official Tic-Tac-Toe rules, 3x3 grid mechanics, winning conditions, draw outcomes, turn timers, and expert strategies for competitive online play.',
+    ogImage: '/assets/images/seo/tic-tac-toe-rules.jpg'
   },
   leaderboard: {
     title: 'TicTacArena Leaderboard — Top Ranked Players & ELO Standings',
-    description: 'Explore the official TicTacArena global leaderboard. Track top ranked Tic-Tac-Toe players, competitive ELO standings, win rates, and division tiers.'
+    description: 'Explore the official TicTacArena global leaderboard. Track top ranked Tic-Tac-Toe players, competitive ELO standings, win rates, and division tiers.',
+    ogImage: '/assets/images/seo/tic-tac-toe-leaderboard.jpg'
   },
   about: {
     title: 'About TicTacArena — Online Multiplayer Strategy & Ranked Play',
-    description: 'Learn about TicTacArena, the competitive multiplayer Tic-Tac-Toe platform connecting players worldwide through ranked matches, ELO ladders, and tournaments.'
+    description: 'Learn about TicTacArena, the competitive multiplayer Tic-Tac-Toe platform connecting players worldwide through ranked matches, ELO ladders, and tournaments.',
+    ogImage: '/assets/images/seo/about-tictacarena.jpg'
   },
   faq: {
     title: 'TicTacArena FAQ — Rules, ELO Ratings, Accounts & Support',
-    description: 'Find answers to common questions about TicTacArena rules, ELO rating calculations, matchmaking, account settings, friend duels, and game support.'
+    description: 'Find answers to common questions about TicTacArena rules, ELO rating calculations, matchmaking, account settings, friend duels, and game support.',
+    ogImage: '/assets/images/seo/tic-tac-toe-faq.jpg'
   },
   contact: {
     title: 'Contact TicTacArena — Support, Feedback & Player Inquiries',
-    description: 'Need help with your TicTacArena account, found a bug, or have suggestions? Contact our support team for prompt assistance and player feedback.'
+    description: 'Need help with your TicTacArena account, found a bug, or have suggestions? Contact our support team for prompt assistance and player feedback.',
+    ogImage: '/assets/images/seo/contact-tictacarena-support.jpg'
   },
   privacy: {
     title: 'Privacy Policy — TicTacArena',
-    description: 'Read how TicTacArena collects, protects, and handles your account data and privacy in compliance with global standards.'
+    description: 'Read how TicTacArena collects, protects, and handles your account data and privacy in compliance with global standards.',
+    ogImage: '/assets/images/seo/tictacarena-privacy-policy.jpg'
   },
   terms: {
     title: 'Terms of Service — TicTacArena',
-    description: 'Review the terms and conditions for playing, competing in ranked matches, and participating in the TicTacArena community.'
+    description: 'Review the terms and conditions for playing, competing in ranked matches, and participating in the TicTacArena community.',
+    ogImage: '/assets/images/seo/tictacarena-terms-of-service.jpg'
   }
 };
 
@@ -1070,17 +1078,40 @@ async function sitemap() {
   if (seo.indexingEnabled === false) {
     return '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>';
   }
-  const urls = new Map(STATIC_PAGES.map(([slug, path]) => [path, { loc: `${base}${path}`, priority: slug === 'home' ? '1.0' : slug === 'leaderboard' ? '0.9' : '0.7' }]));
+  const toAbs = (value) => {
+    const raw = String(value || '').trim();
+    if (!raw) return '';
+    if (/^https?:\/\//i.test(raw)) return raw;
+    return base ? `${base}${raw.startsWith('/') ? raw : `/${raw}`}` : raw;
+  };
+  const urls = new Map(
+    STATIC_PAGES.map(([slug, path]) => [
+      path,
+      {
+        loc: `${base}${path}`,
+        priority: slug === 'home' ? '1.0' : slug === 'leaderboard' ? '0.9' : '0.7',
+        image: toAbs(STATIC_PAGE_DEFAULTS[slug]?.ogImage || seo.ogImage)
+      }
+    ])
+  );
   pages.rows.forEach((page) => {
     if (page.no_index || page.status !== 'published' || !PUBLIC_PAGE_SLUGS.has(page.slug)) return;
     const path = `/${page.slug}`;
     if (RESTRICTED_PATHS.some((restricted) => path === restricted || path.startsWith(`${restricted}/`))) return;
-    urls.set(path, { loc: `${base}${path}`, priority: '0.6', lastmod: page.updated_at });
+    urls.set(path, {
+      loc: `${base}${path}`,
+      priority: '0.6',
+      lastmod: page.updated_at,
+      image: toAbs(page.og_image || STATIC_PAGE_DEFAULTS[page.slug]?.ogImage || seo.ogImage)
+    });
   });
   const body = [...urls.values()]
-    .map((entry) => `  <url><loc>${escapeXml(entry.loc)}</loc>${entry.lastmod ? `<lastmod>${new Date(entry.lastmod).toISOString()}</lastmod>` : ''}<priority>${entry.priority}</priority></url>`)
+    .map(
+      (entry) =>
+        `  <url><loc>${escapeXml(entry.loc)}</loc>${entry.lastmod ? `<lastmod>${new Date(entry.lastmod).toISOString()}</lastmod>` : ''}<priority>${entry.priority}</priority>${entry.image ? `<image:image><image:loc>${escapeXml(entry.image)}</image:loc></image:image>` : ''}</url>`
+    )
     .join('\n');
-  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${body}\n</urlset>`;
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">\n${body}\n</urlset>`;
 }
 
 async function robots() {
@@ -1105,8 +1136,9 @@ async function seoAudit() {
     const title = String(page?.seo_title || page?.title || def.title || '').trim();
     const description = String(page?.seo_description || page?.excerpt || def.description || '').trim();
     const canonical = page?.canonical_url || (base ? `${base}${path}` : '');
+    const ogImage = String(page?.og_image || def.ogImage || seo.ogImage || '').trim();
     const noIndex = Boolean(page?.no_index) || seo.indexingEnabled === false;
-    return { slug, path, title, description, canonical, noIndex, source: page ? 'cms' : 'static' };
+    return { slug, path, title, description, canonical, ogImage, noIndex, source: page ? 'cms' : 'static' };
   });
 
   const issues = [];
@@ -1114,13 +1146,13 @@ async function seoAudit() {
   if (!String(seo.description || '').trim()) issues.push({ level: 'error', field: 'description', message: 'Global meta description is missing.' });
   if (!base) issues.push({ level: 'error', field: 'canonicalBase', message: 'Canonical base URL is missing; canonical tags and sitemap URLs will be disabled.' });
   if (!String(seo.faviconUrl || '').trim()) issues.push({ level: 'warning', field: 'faviconUrl', message: 'Favicon URL is not configured.' });
-  if (!String(seo.ogImage || '').trim()) issues.push({ level: 'warning', field: 'ogImage', message: 'Open Graph image is not configured; social cards will use a summary card.' });
 
   const titleCounts = new Map();
   const descriptionCounts = new Map();
   routes.forEach((route) => {
     if (!route.title) issues.push({ level: 'error', page: route.path, message: 'Page title is missing.' });
     if (!route.description) issues.push({ level: 'warning', page: route.path, message: 'Meta description is missing.' });
+    if (!route.ogImage) issues.push({ level: 'warning', page: route.path, message: 'Search/Open Graph thumbnail image is missing.' });
     if (!route.canonical) issues.push({ level: 'warning', page: route.path, message: 'Canonical URL cannot be generated.' });
     if (route.noIndex) issues.push({ level: 'warning', page: route.path, message: 'Page is excluded from indexing.' });
     if (route.title) titleCounts.set(route.title, (titleCounts.get(route.title) || 0) + 1);

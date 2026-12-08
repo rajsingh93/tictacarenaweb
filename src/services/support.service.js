@@ -32,20 +32,33 @@ async function create(user, input) {
 }
 
 const PLAYER_TICKET_COLUMNS =
-  'id, subject, category, status, priority, message, resolution_note, created_at, updated_at, last_reply_at';
+  'id, subject, category, status, message, resolution_note, created_at';
+const PLAYER_TICKET_LIST_COLUMNS = 'id, subject, category, status, message, created_at';
+
+function ticketSummary(ticket) {
+  // The list renders a one-line subject; the full message belongs to the
+  // detail request (a single thread), not to every row in the inbox.
+  return {
+    id: ticket.id,
+    subject: ticket.subject || String(ticket.message || '').split('\n')[0].slice(0, 90) || 'Support request',
+    category: ticket.category,
+    status: ticket.status,
+    created_at: ticket.created_at
+  };
+}
 
 async function listMine(user, { limit = 50 } = {}) {
   const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
   const tickets = await many(
     admin
       .from('support_tickets')
-      .select(PLAYER_TICKET_COLUMNS)
+      .select(PLAYER_TICKET_LIST_COLUMNS)
       .eq('user_id', user.id)
       .order('created_at', { ascending: false })
       .limit(safeLimit),
     'Could not load your support requests'
   );
-  return { tickets };
+  return { tickets: tickets.map(ticketSummary) };
 }
 
 async function detailMine(user, id) {

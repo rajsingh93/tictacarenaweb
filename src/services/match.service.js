@@ -16,9 +16,13 @@ const MATCH_PLAYER_JOIN =
   'player1:users!matches_player1_id_fkey(id, username, avatar_url, avatar_emoji), player2:users!matches_player2_id_fkey(id, username, avatar_url, avatar_emoji)';
 
 const HISTORY_LIMIT = 10;
+// The history page shows the default ten; the post-game rail asks for twelve.
+// Clamping to the default silently truncated that request, so allow a small
+// bounded maximum instead of changing what the history page receives.
+const HISTORY_MAX = 20;
 
 async function history(user, { limit = HISTORY_LIMIT } = {}) {
-  const size = Math.min(Math.max(Number(limit) || HISTORY_LIMIT, 1), HISTORY_LIMIT);
+  const size = Math.min(Math.max(Number(limit) || HISTORY_LIMIT, 1), HISTORY_MAX);
   const rows = await many(
     admin
       .from('match_history')

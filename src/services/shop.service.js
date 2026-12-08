@@ -1,6 +1,6 @@
 'use strict';
 
-const { admin, many, rpc } = require('../utils/db');
+const { admin, many, rpc, count } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
 const { equippedItem, shopItem } = require('../utils/mappers');
 
@@ -47,7 +47,19 @@ async function listItems(user, type) {
   };
 }
 
-async function owned(user) {
+async function owned(user, { summary = false } = {}) {
+  // Profile pages only show how many items the player owns; a count avoids
+  // shipping the whole inventory for one number.
+  if (summary) {
+    const total = await count(
+      admin
+        .from('purchased_avatars')
+        .select('avatar_id', { count: 'exact', head: true })
+        .eq('user_id', user.id),
+      'Could not count your vault items'
+    );
+    return { total };
+  }
   const rows = await many(
     admin
       .from('purchased_avatars')

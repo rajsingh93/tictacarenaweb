@@ -33,6 +33,7 @@ function setupChatHandlers(socketServer) {
     const readLimiter = createRateLimiter({ minIntervalMs: 900, windowMs: 60_000, max: 60 });
     const worldHistoryLimiter = createRateLimiter({ minIntervalMs: 1500, windowMs: 60_000, max: 20 });
     const worldLimiter = createRateLimiter({ minIntervalMs: 2500, windowMs: 5 * 60_000, max: 30 });
+    const deleteLimiter = createRateLimiter({ minIntervalMs: 250, windowMs: 60_000, max: 40 });
 
     socket.on('chat:send', async (data = {}, ack) => {
       const respond = (payload) => {
@@ -112,6 +113,62 @@ function setupChatHandlers(socketServer) {
         io.emit('worldchat:message', message);
       } catch (error) {
         socket.emit('worldchat:error', { error: error.message });
+      }
+    });
+
+    socket.on('chat:delete', async (data = {}, ack) => {
+      const respond = (payload) => {
+        if (typeof ack === 'function') ack(payload);
+      };
+
+      if (!deleteLimiter()) {
+        const error = 'Please wait a moment before deleting another message.';
+        limited(socket, 'chat:delete', error);
+        socket.emit('chat:error', { error });
+        respond({ ok: false, error });
+        return;
+      }
+
+      try {
+        const messageId = Number(data.messageId ?? data.id);
+        const result = await chatService.deleteMessage(user, messageId);
+        const payload = {
+          id: result.id,
+          sender_id: result.sender_id,
+          receiver_id: result.receiver_id,
+          wasUnread: result.wasUnread,
+          latestMessage: result.latestMessage
+        };
+        sendToUser(result.sender_id, 'chat:deleted', payload);
+        sendToUser(result.receiver_id, 'chat:deleted', payload);
+        respond({ ok: true, ...payload });
+      } catch (error) {
+        socket.emit('chat:error', { error: error.message });
+        respond({ ok: false, error: error.message });
+      }
+    });
+
+    socket.on('worldchat:delete', async (data = {}, ack) => {
+      const respond = (payload) => {
+        if (typeof ack === 'function') ack(payload);
+      };
+
+      if (!deleteLimiter()) {
+        const error = 'Please wait a moment before deleting another message.';
+        socket.emit('worldchat:error', { error });
+        respond({ ok: false, error });
+        return;
+      }
+
+      try {
+        const messageId = Number(data.messageId ?? data.id);
+        const result = await chatService.deleteWorldMessage(user, messageId);
+        const payload = { id: result.id, sender_id: result.sender_id };
+        io.emit('worldchat:deleted', payload);
+        respond({ ok: true, ...payload });
+      } catch (error) {
+        socket.emit('worldchat:error', { error: error.message });
+        respond({ ok: false, error: error.message });
       }
     });
   });

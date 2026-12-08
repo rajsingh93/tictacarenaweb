@@ -7,7 +7,7 @@ const friendService = require('./friend.service');
 const userService = require('./user.service');
 const settingsService = require('./settings.service');
 const restrictionService = require('./restriction.service');
-const { CHAT_FRIEND_COLUMNS, chatFriend } = require('../utils/mappers');
+const { CHAT_FRIEND_COLUMNS, chatFriend, chatListEntry } = require('../utils/mappers');
 const { rankTitleForScore } = require('../utils/rank');
 
 const HISTORY_LIMIT = 50;
@@ -88,7 +88,9 @@ async function canMessage(sender, receiverId) {
 
 async function list(user) {
   const data = await rpc('get_chat_list', { p_user_id: user.id }, 'Could not load your conversations');
-  return { chats: Array.isArray(data) ? data : [] };
+  // The RPC returns extra profile columns (e.g. last_seen) that the inbox
+  // never renders; send only the fields the conversation list uses.
+  return { chats: Array.isArray(data) ? data.map(chatListEntry) : [] };
 }
 
 async function conversation(user, friendId, { before = null } = {}) {
@@ -250,14 +252,110 @@ async function world(limit, before) {
   return worldHistory(limit, before);
 }
 
+function parseMessageId(rawId) {
+  const id = Number(rawId);
+  if (!Number.isInteger(id) || id <= 0) {
+    throw ApiError.badRequest('INVALID_MESSAGE', 'Invalid message');
+  }
+  return id;
+}
+
+/** Delete one of the caller's personal chat messages and return the updated conversation preview. */
+async function deleteMessage(user, rawMessageId) {
+  const messageId = parseMessageId(rawMessageId);
+  const row = await one(
+    admin
+      .from('chat_messages')
+      .select('id, sender_id, receiver_id, is_read')
+      .eq('id', messageId)
+      .maybeSingle(),
+    'Could not load that message'
+  );
+  if (!row) throw ApiError.notFound('MESSAGE_NOT_FOUND', 'That message no longer exists');
+  if (String(row.sender_id) !== String(user.id)) {
+    throw ApiError.forbidden('FORBIDDEN', 'You can only delete your own messages');
+  }
+
+  const deleted = await one(
+    admin
+      .from('chat_messages')
+      .delete()
+      .eq('id', messageId)
+      .eq('sender_id', user.id)
+      .select('id')
+      .maybeSingle(),
+    'Could not delete the message'
+  );
+  if (!deleted) throw ApiError.notFound('MESSAGE_NOT_FOUND', 'That message no longer exists');
+
+  const latest = await one(
+    admin
+      .from('chat_messages')
+      .select('id, sender_id, message, created_at')
+      .or(
+        `and(sender_id.eq.${row.sender_id},receiver_id.eq.${row.receiver_id}),and(sender_id.eq.${row.receiver_id},receiver_id.eq.${row.sender_id})`
+      )
+      .order('id', { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+    'Could not update the conversation preview'
+  );
+
+  return {
+    id: row.id,
+    sender_id: row.sender_id,
+    receiver_id: row.receiver_id,
+    wasUnread: !row.is_read,
+    latestMessage: latest || null,
+    message: 'Message deleted'
+  };
+}
+
+/** Delete one of the caller's world chat messages. */
+async function deleteWorldMessage(user, rawMessageId) {
+  const messageId = parseMessageId(rawMessageId);
+  const row = await one(
+    admin
+      .from('world_chat_messages')
+      .select('id, sender_id')
+      .eq('id', messageId)
+      .maybeSingle(),
+    'Could not load that message'
+  );
+  if (!row) throw ApiError.notFound('MESSAGE_NOT_FOUND', 'That message no longer exists');
+  if (String(row.sender_id) !== String(user.id)) {
+    throw ApiError.forbidden('FORBIDDEN', 'You can only delete your own messages');
+  }
+
+  const deleted = await one(
+    admin
+      .from('world_chat_messages')
+      .delete()
+      .eq('id', messageId)
+      .eq('sender_id', user.id)
+      .select('id')
+      .maybeSingle(),
+    'Could not delete the message'
+  );
+  if (!deleted) throw ApiError.notFound('MESSAGE_NOT_FOUND', 'That message no longer exists');
+
+  return {
+    id: row.id,
+    sender_id: row.sender_id,
+    message: 'Message deleted'
+  };
+}
+
 module.exports = {
   list,
   conversation,
   saveMessage,
+  deleteMessage,
   markRead,
   worldHistory,
   world,
   saveWorldMessage,
+  deleteWorldMessage,
   validateMessage,
   applyModerationPolicy,
   worldRow

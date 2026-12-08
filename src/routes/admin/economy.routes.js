@@ -19,6 +19,8 @@ router.get('/economy/suspicious', can('economy.view'), asyncHandler(controller.s
 router.post('/economy/adjust', can('economy.manage'), validate(adjustCoinsSchema), asyncHandler(controller.adjustCoins));
 router.get('/shop', can('economy.view'), asyncHandler(controller.shopItems));
 router.post('/shop', can('economy.manage'), upload.single('image'), asyncHandler(controller.createShopItem));
+router.put('/shop/:id', numericParam('id'), can('economy.manage'), upload.single('image'), asyncHandler(controller.updateShopItem));
+router.patch('/shop/:id', numericParam('id'), can('economy.manage'), upload.single('image'), asyncHandler(controller.updateShopItem));
 router.delete('/shop/:id', numericParam('id'), can('economy.manage'), asyncHandler(controller.deleteShopItem));
 router.get('/leaderboard', can('leaderboard.view'), asyncHandler(controller.ladder));
 router.get('/leaderboard/snapshots', can('leaderboard.view'), asyncHandler(controller.leaderboardSnapshots));
