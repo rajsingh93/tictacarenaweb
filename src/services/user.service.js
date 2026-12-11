@@ -15,9 +15,10 @@ const achievementService = require('./achievement.service');
 const bannerService = require('./banner.service');
 const matchService = require('./match.service');
 const leaderboardService = require('./leaderboard.service');
+const statsService = require('./stats.service');
 const friendService = require('./friend.service');
 const shopService = require('./shop.service');
-const { cleanText } = require('../utils/sanitize');
+const { cleanText, escapeLike } = require('../utils/sanitize');
 
 const SETTINGS_COLUMNS =
   'sound, music, haptics, auto_rematch, profile_visibility, who_can_message, block_invites, push_notifications, match_invites, rewards, friend_activity, language';
@@ -223,14 +224,15 @@ async function badgeCounts(userId) {
 
 async function me(user) {
 
-  const [equipped, badges] = await Promise.all([
+  const [equipped, badges, globalRank] = await Promise.all([
     equippedFor(user.id),
-    badgeCounts(user.id)
+    badgeCounts(user.id),
+    leaderboardService.userPosition(user.id)
   ]);
 
   return {
     user: {
-      ...sessionUser(user),
+      ...sessionUser({ ...user, global_rank: globalRank }),
       friend_count: Number(badges?.friends || 0),
       unread_notifications: Number(badges?.notifications || 0),
       unread_messages: Number(badges?.messages || 0),
@@ -259,8 +261,12 @@ async function dashboard(user) {
     leaderboardService.topPlayers('global', 4).catch(() => []),
     // The dashboard previews at most four friends and only counts vault items,
     // so it asks for the small payload instead of the full lists.
-    friendService.listFriends(user, { limit: 4 }).catch(() => ({ friends: [] })),
-    shopService.vaultSummary(user).catch(() => ({ skins: 0, frames: 0 }))
+    user.is_anonymous
+      ? Promise.resolve({ friends: [] })
+      : friendService.listFriends(user, { limit: 4 }).catch(() => ({ friends: [] })),
+    user.is_anonymous
+      ? Promise.resolve({ skins: 0, frames: 0 })
+      : shopService.vaultSummary(user).catch(() => ({ skins: 0, frames: 0 }))
   ]);
 
   return {
@@ -298,19 +304,23 @@ async function assertProfileVisible(viewer, targetId) {
 async function profileFromRow(viewer, target, { includeAchievements = false } = {}) {
   const relation = await assertProfileVisible(viewer, target.id);
   const isSelf = relation === 'self';
-  const [equipped, achievementsData] = await Promise.all([
+  const [equipped, achievementsData, globalRank] = await Promise.all([
     equippedFor(target.id),
     includeAchievements
       ? achievementService
           .list({ id: Number(target.id) }, { publicView: true })
           .catch(() => ({ achievements: [], unlocked: 0 }))
-      : Promise.resolve(null)
+      : Promise.resolve(null),
+    leaderboardService.userPosition(target.id).catch(() => null)
   ]);
 
   const payload = {
     // Coins are only part of your own profile and come from the verified
     // session account, so the users table is never queried for them here.
-    user: publicPlayer(isSelf ? { ...target, coins: viewer?.coins } : target, { includeCoins: isSelf }),
+    user: publicPlayer(
+      isSelf ? { ...target, coins: viewer?.coins, global_rank: globalRank } : { ...target, global_rank: globalRank },
+      { includeCoins: isSelf }
+    ),
     equipped,
     friendship_status: relation,
     is_self: isSelf
@@ -343,7 +353,7 @@ async function profile(viewer, targetId, { includeAchievements = false } = {}) {
 async function profileByUsername(viewer, username, { includeAchievements = false } = {}) {
   const clean = cleanText(username, 30).trim();
   if (!clean) throw ApiError.badRequest('INVALID_USERNAME', 'Invalid username');
-  const escaped = clean.replace(/[\\%_]/g, '\\$&');
+  const escaped = escapeLike(clean);
 
   const target = await one(
     admin.from('users').select(PUBLIC_USER_COLUMNS).ilike('username', escaped).maybeSingle(),
@@ -474,9 +484,11 @@ async function updateMe(user, input) {
     String(patch.username).toLowerCase() !== String(user.username || '').toLowerCase()
   ) {
     leaderboardService.invalidateCache();
+    statsService.invalidateCache();
   }
 
-  return { user: sessionUser(updated), equipped: await equippedFor(user.id) };
+  const globalRank = await leaderboardService.userPosition(user.id).catch(() => null);
+  return { user: sessionUser({ ...updated, global_rank: globalRank }), equipped: await equippedFor(user.id) };
 }
 
 async function search(user, query) {
@@ -509,7 +521,7 @@ async function setAvatar(user, imageUrl) {
     'Could not update your avatar'
   );
 
-  const current = await one(
+  const current = await many(
     admin
       .from('purchased_avatars')
       .select('avatar_id, avatars(id, type)')

@@ -1,6 +1,7 @@
 'use strict';
 
 const platform = require('../services/adminPlatform.service');
+const liveops = require('../services/admin/liveops.service');
 const economy = require('../services/adminEconomy.service');
 const content = require('../services/adminContent.service');
 const system = require('../services/adminSystem.service');
@@ -18,6 +19,10 @@ async function analytics(req, res) {
 
 async function live(req, res) {
   res.json(await platform.liveState());
+}
+
+async function liveOperations(req, res) {
+  res.json(await liveops.liveOperations(req));
 }
 
 async function search(req, res) {
@@ -535,6 +540,7 @@ module.exports = {
   overview,
   analytics,
   live,
+  liveOperations,
   search,
   exportData,
   users,

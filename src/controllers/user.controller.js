@@ -5,6 +5,7 @@ const uploadService = require('../services/upload.service');
 const { invalidateUserCache } = require('../middleware/auth');
 const { invalidateEquippedCache } = userService;
 const { ApiError } = require('../utils/ApiError');
+const realtime = require('../socket/realtime');
 
 async function me(req, res) {
   res.json(await userService.me(req.user));
@@ -45,6 +46,7 @@ async function updateMe(req, res) {
   const result = await userService.updateMe(req.user, req.body);
   invalidateUserCache(req.user.id);
   invalidateEquippedCache(req.user.id);
+  if (result?.user) realtime.toUser(req.user.id, 'user:update', { user: result.user });
   res.json(result);
 }
 
@@ -62,6 +64,7 @@ async function uploadAvatar(req, res) {
   const result = await userService.setAvatar(req.user, uploaded.url);
   invalidateUserCache(req.user.id);
   invalidateEquippedCache(req.user.id);
+  if (result?.user) realtime.toUser(req.user.id, 'user:update', { user: result.user });
   res.status(201).json(result);
 }
 

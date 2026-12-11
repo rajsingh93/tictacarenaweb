@@ -3,6 +3,7 @@
 const shopService = require('../services/shop.service');
 const { invalidateUserCache } = require('../middleware/auth');
 const { invalidateEquippedCache } = require('../services/user.service');
+const realtime = require('../socket/realtime');
 
 async function items(req, res) {
   res.json(await shopService.listItems(req.user, req.query.type));
@@ -16,6 +17,7 @@ async function buy(req, res) {
   const result = await shopService.buy(req.user, req.params.id);
   invalidateUserCache(req.user.id);
   invalidateEquippedCache(req.user.id);
+  if (result?.coins !== undefined) realtime.toUser(req.user.id, 'economy:update', { coins: result.coins });
   res.json(result);
 }
 

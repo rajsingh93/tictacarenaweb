@@ -21,7 +21,29 @@ const token = z.string().min(10, 'A valid token is required').max(4096);
 
 const signupSchema = z.object({ username, email, password });
 
-const loginSchema = z.object({ email, password: z.string().min(1, 'Password is required') });
+const loginSchema = z.object({
+  email,
+  password: z.string().min(1, 'Password is required'),
+  switchGuest: z.boolean().optional()
+});
+
+const guestUpgradeSchema = z.object({
+  username: username.optional(),
+  email,
+  returnTo: z.string().trim().max(300).optional()
+});
+
+const guestVerifySchema = z
+  .object({
+    code: token.optional(),
+    accessToken: token.optional(),
+    verificationToken: token.optional(),
+    password: password.optional(),
+    returnTo: z.string().trim().max(300).optional()
+  })
+  .refine((data) => Boolean(data.code || data.accessToken || data.verificationToken), {
+    message: 'A verification code or token is required'
+  });
 
 const verificationSchema = z.object({
   verificationToken: token.optional(),
@@ -162,6 +184,8 @@ const clientMetricsSchema = z.object({
 module.exports = {
   signupSchema,
   loginSchema,
+  guestUpgradeSchema,
+  guestVerifySchema,
   verificationSchema,
   forgotPasswordSchema,
   resetPasswordSchema,

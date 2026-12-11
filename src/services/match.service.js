@@ -4,6 +4,9 @@ const { admin, one, many, rpc } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
 const { SESSION_USER_COLUMNS, matchSummary, matchDetail, sessionUser } = require('../utils/mappers');
 const settingsService = require('./settings.service');
+const leaderboardService = require('./leaderboard.service');
+const statsService = require('./stats.service');
+const { invalidateUserCache } = require('../middleware/auth');
 
 const BOT_USERNAME = 'TicBot';
 
@@ -179,10 +182,17 @@ async function trainingResult(user, input) {
     'Could not save your training result'
   );
 
-  const refreshed = await one(
-    admin.from('users').select(SESSION_USER_COLUMNS).eq('id', user.id).single(),
-    'Could not refresh your account'
-  );
+  invalidateUserCache(user.id);
+  leaderboardService.invalidateCache([user.id]);
+  statsService.invalidateCache();
+
+  const [refreshed, globalRank] = await Promise.all([
+    one(
+      admin.from('users').select(SESSION_USER_COLUMNS).eq('id', user.id).single(),
+      'Could not refresh your account'
+    ),
+    leaderboardService.userPosition(user.id).catch(() => null)
+  ]);
 
   return {
     message: rewardCapped
@@ -191,7 +201,7 @@ async function trainingResult(user, input) {
     result: input.result,
     rewards: { xp: rewards.xp, coins: rewards.coins, score: rewards.score },
     capped: rewardCapped,
-    user: sessionUser(refreshed)
+    user: sessionUser({ ...refreshed, global_rank: globalRank })
   };
 }
 

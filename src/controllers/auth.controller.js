@@ -2,6 +2,8 @@
 
 const authService = require('../services/auth.service');
 const userService = require('../services/user.service');
+const statsService = require('../services/stats.service');
+const presence = require('../socket/presence');
 const { setSessionCookie, clearSessionCookie } = require('../utils/cookies');
 const { signSession } = require('../utils/jwt');
 const { invalidateUserCache } = require('../middleware/auth');
@@ -38,7 +40,7 @@ async function login(req, res) {
 
   let result;
   try {
-    result = await authService.login(req.body);
+    result = await authService.login(req.body, req.user, req, res);
   } catch (error) {
     if (error.code === 'INVALID_CREDENTIALS') loginGuard.recordFailure(guardKey);
     throw error;
@@ -51,10 +53,13 @@ async function login(req, res) {
 
 async function logout(req, res) {
   clearSessionCookie(res, req);
+  authService.clearGuestLink(res, req);
   if (req.user) {
     invalidateUserCache(req.user.id);
     await userService.setOnline(req.user.id, false);
+    presence.disconnectUser(req.user.id);
   }
+  statsService.invalidateCache();
   res.json({ message: 'Signed out' });
 }
 
@@ -89,6 +94,17 @@ async function me(req, res) {
   res.json({ ...data, user: extras.user, equipped: extras.equipped });
 }
 
+async function session(req, res) {
+  if (!req.user) {
+    return res.json({ authenticated: false, user: null });
+  }
+  const [data, extras] = await Promise.all([
+    authService.me(req.user),
+    userService.me(req.user)
+  ]);
+  return res.json({ authenticated: true, ...data, user: extras.user, equipped: extras.equipped });
+}
+
 async function changePassword(req, res) {
   const result = await authService.changePassword(req.user, req.body);
 
@@ -99,7 +115,46 @@ async function changePassword(req, res) {
 async function deleteAccount(req, res) {
   const result = await authService.deleteAccount(req.user, req.body);
   clearSessionCookie(res, req);
+  authService.clearGuestLink(res, req);
   res.json(result);
+}
+
+async function startGuest(req, res) {
+  const result = await authService.startGuest(req, res);
+  if (result.sessionToken) setSessionCookie(res, result.sessionToken, req);
+  res.status(result.reused ? 200 : 201).json(publicResult(result));
+}
+
+async function upgradeGuest(req, res) {
+  res.json(await authService.upgradeGuest(req.user, req.body, req, res));
+}
+
+async function verifyGuestUpgrade(req, res) {
+  const result = await authService.verifyGuestUpgrade(req.body, req, res);
+  if (result.upgraded && result.sessionToken) setSessionCookie(res, result.sessionToken, req);
+  res.json(publicResult(result));
+}
+
+async function resendGuestUpgrade(req, res) {
+  res.json(await authService.resendGuestUpgrade(req.user, req, res));
+}
+
+async function guestStatus(req, res) {
+  res.json(await authService.guestUpgradeStatus(req.user));
+}
+
+async function guestGoogleStart(req, res) {
+  const url = await authService.guestGoogleStart(req.user, req, res);
+  res.redirect(url);
+}
+
+async function guestGoogleCallback(req, res) {
+  const result = await authService.guestGoogleCallback(req, res);
+  if (!result || !result.ok || !result.sessionToken) {
+    return res.redirect(result?.redirectTo || `${env.siteUrl}/pages/signup.html?error=google_link_failed`);
+  }
+  setSessionCookie(res, result.sessionToken, req);
+  res.redirect(result.redirectTo);
 }
 
 module.exports = {
@@ -113,6 +168,14 @@ module.exports = {
   googleStart,
   googleCallback,
   me,
+  session,
   changePassword,
-  deleteAccount
+  deleteAccount,
+  startGuest,
+  upgradeGuest,
+  verifyGuestUpgrade,
+  resendGuestUpgrade,
+  guestStatus,
+  guestGoogleStart,
+  guestGoogleCallback
 };

@@ -1,11 +1,53 @@
 'use strict';
 
-const { admin, one, many, count, adminOverview, safeLiveGames } = require('./_shared');
+const { admin, one, many, count, rpc, adminOverview, safeLiveGames } = require('./_shared');
+
+function previousRange(window) {
+  const end = new Date(new Date(window.start).getTime() - 1);
+  const start = new Date(end.getTime() - (Math.max(1, window.days) - 1) * 86400000);
+  return {
+    start: start.toISOString(),
+    end: end.toISOString(),
+    days: window.days,
+    label: `${start.toISOString().slice(0, 10)} to ${end.toISOString().slice(0, 10)}`
+  };
+}
+
+function delta(current, previous) {
+  const now = Number(current) || 0;
+  const before = Number(previous) || 0;
+  return {
+    current: now,
+    previous: before,
+    change: now - before,
+    changePct: before ? Math.round(((now - before) / before) * 1000) / 10 : null
+  };
+}
+
+async function audienceStats() {
+  const since = (days) => new Date(Date.now() - days * 86400000).toISOString();
+  const [dau, wau, mau, guests, totalUsers, sessionsActive] = await Promise.all([
+    count(admin.from('users').select('id', { count: 'exact', head: true }).eq('is_bot', false).gte('last_seen', since(1))).catch(() => 0),
+    count(admin.from('users').select('id', { count: 'exact', head: true }).eq('is_bot', false).gte('last_seen', since(7))).catch(() => 0),
+    count(admin.from('users').select('id', { count: 'exact', head: true }).eq('is_bot', false).gte('last_seen', since(30))).catch(() => 0),
+    count(admin.from('users').select('id', { count: 'exact', head: true }).eq('is_anonymous', true)).catch(() => 0),
+    count(admin.from('users').select('id', { count: 'exact', head: true }).eq('is_bot', false)).catch(() => 0),
+    count(
+      admin
+        .from('admin_sessions')
+        .select('id', { count: 'exact', head: true })
+        .is('revoked_at', null)
+        .gt('expires_at', new Date().toISOString())
+    ).catch(() => 0)
+  ]);
+  return { dau, wau, mau, guests, totalUsers, sessionsActive };
+}
 
 async function dashboard(input = {}) {
   const window = adminOverview.range(input);
-  const [overview, recentUsers, alerts, flags, campaigns, live] = await Promise.all([
-    adminOverview.overview(input),
+  const previous = previousRange(window);
+  const [overview, recentUsers, alerts, flags, campaigns, live, audience, previousData] = await Promise.all([
+    adminOverview.overview({ start: window.start, end: window.end }),
     many(
       admin
         .from('users')
@@ -29,19 +71,40 @@ async function dashboard(input = {}) {
         .limit(5),
       'Could not load campaigns'
     ).catch(() => []),
-    liveState()
+    liveState(),
+    audienceStats(),
+    rpc('get_admin_overview', { p_start: previous.start, p_end: previous.end }, 'Could not load the previous period').catch(() => null)
   ]);
 
   const summary = overview.summary || {};
   const active = Number(summary.activeUsers) || 0;
   const totalUsers = Number(summary.totalUsers) || 0;
+  const previousSummary = previousData?.summary || {};
+  const guestShare = audience.totalUsers ? Math.round((audience.guests / audience.totalUsers) * 1000) / 10 : 0;
 
   return {
     ...overview,
     summary: {
       ...summary,
+      dau: audience.dau,
+      wau: audience.wau,
+      mau: audience.mau,
+      guests: audience.guests,
+      guestShare,
+      sessionsActive: audience.sessionsActive,
       retentionRate: totalUsers ? Math.round((active / totalUsers) * 1000) / 10 : 0,
       matchesPerActiveUser: active ? Math.round((Number(summary.matches) || 0) / active * 10) / 10 : 0
+    },
+    comparison: {
+      range: previous,
+      users: delta(summary.activeUsers, previousSummary.activeUsers),
+      newUsers: delta(summary.newUsers, previousSummary.newUsers),
+      matches: delta(summary.matches, previousSummary.matches),
+      revenueCents: delta(summary.revenueCents, previousSummary.revenueCents),
+      chatMessages: delta(
+        Number(summary.chatMessages) + Number(summary.worldMessages),
+        Number(previousSummary.chatMessages) + Number(previousSummary.worldMessages)
+      )
     },
     recentUsers,
     alerts,

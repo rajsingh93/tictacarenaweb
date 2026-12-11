@@ -50,8 +50,20 @@ const HTML_ROUTES = (function buildHtmlRoutes(baseDir) {
   return routes;
 })(FRONTEND_DIR);
 
+const HTML_ALIASES = new Map([
+  ['home', '/index.html'],
+  ['index', '/index.html'],
+  ['friends', '/pages/friends-list.html'],
+  ['admin', '/admin/index.html']
+]);
+
 function resolveHtmlFile(requestPath) {
-  const requested = requestPath === '/' ? 'index.html' : requestPath.replace(/^\//, '');
+  const requested = requestPath === '/' ? 'index.html' : requestPath.replace(/^\/+|\/+$/g, '');
+  const cleanKey = requested.replace(/\.html$/i, '').toLowerCase();
+  const aliasTarget = HTML_ALIASES.get(cleanKey);
+  if (aliasTarget && HTML_ROUTES.has(aliasTarget)) {
+    return HTML_ROUTES.get(aliasTarget);
+  }
   // `pages/<name>.html` wins over a same-named file at the root, matching the
   // previous lookup order.
   if (!requested.endsWith('.html')) {

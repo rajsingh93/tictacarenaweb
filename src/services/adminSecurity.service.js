@@ -23,7 +23,7 @@ const SESSION_CACHE = new Map();
 const CONSUMED_2FA_NONCES = new Map();
 
 const PUBLIC_ADMIN_USER_COLUMNS =
-  'id, auth_user_id, username, email, avatar_url, avatar_emoji, is_admin, is_banned, is_bot, level, rank_title, created_at';
+  'id, auth_user_id, username, email, avatar_url, avatar_emoji, is_admin, is_banned, is_bot, email_verified, is_anonymous, level, rank_title, created_at';
 const SECURITY_COLUMNS =
   'user_id, role, permissions, is_active, require_2fa, totp_enabled, ip_allowlist, last_2fa_at, created_at, updated_at';
 const SESSION_COLUMNS =
@@ -97,7 +97,7 @@ async function loadUserById(userId) {
 }
 
 async function getAccess(user, { refresh = false } = {}) {
-  if (!user?.id) return null;
+  if (!user?.id || user.is_anonymous === true || user.email_verified !== true) return null;
   const id = Number(user.id);
   if (!refresh) {
     const cached = ACCESS_CACHE.get(id);
@@ -924,14 +924,22 @@ async function setRole(actor, targetId, role, overrides = {}, req) {
   }
 
   if (role === 'player') {
-    await admin
+    const previousSecurity = await securityRow(target.id).catch(() => null);
+    const { error: revokeError } = await admin
       .from('admin_security')
       .update({ is_active: false })
       .eq('user_id', target.id);
-    await admin
+    if (revokeError) throw new ApiError(502, 'DATABASE_ERROR', 'Could not update the administrator role');
+    const { error: flagError } = await admin
       .from('users')
       .update({ is_admin: false, last_admin_action_at: new Date().toISOString() })
       .eq('id', target.id);
+    if (flagError) {
+      if (previousSecurity) {
+        await admin.from('admin_security').update({ is_active: previousSecurity.is_active }).eq('user_id', target.id);
+      }
+      throw new ApiError(502, 'DATABASE_ERROR', 'Could not update the administrator role');
+    }
     invalidateAccess(target.id);
     require('../middleware/auth').invalidateUserCache(target.id);
     await audit.record(actor.user || { id: actor.user_id, username: actor.username }, 'security.role.revoke', {
@@ -948,6 +956,7 @@ async function setRole(actor, targetId, role, overrides = {}, req) {
   }
 
   const cleanOverrides = sanitizeOverrides(overrides);
+  const previousSecurity = await securityRow(target.id).catch(() => null);
   const { error } = await admin
     .from('admin_security')
     .upsert(
@@ -961,10 +970,26 @@ async function setRole(actor, targetId, role, overrides = {}, req) {
     );
   if (error) throw new ApiError(502, 'DATABASE_ERROR', 'Could not update the administrator role');
 
-  await admin
+  const { error: flagError } = await admin
     .from('users')
     .update({ is_admin: true, last_admin_action_at: new Date().toISOString() })
     .eq('id', target.id);
+  if (flagError) {
+    if (previousSecurity) {
+      await admin.from('admin_security').upsert(
+        {
+          user_id: target.id,
+          role: previousSecurity.role,
+          permissions: previousSecurity.permissions || {},
+          is_active: previousSecurity.is_active
+        },
+        { onConflict: 'user_id' }
+      );
+    } else {
+      await admin.from('admin_security').delete().eq('user_id', target.id);
+    }
+    throw new ApiError(502, 'DATABASE_ERROR', 'Could not update the administrator role');
+  }
   invalidateAccess(target.id);
   require('../middleware/auth').invalidateUserCache(target.id);
   await audit.record(actor.user || { id: actor.user_id, username: actor.username }, 'security.role.assign', {
@@ -1063,14 +1088,15 @@ async function listAdmins() {
   return users.map((user) => {
     const row = byUser.get(String(user.id));
     const owner = isOwnerEmail(user);
-    const role = owner ? 'super_admin' : row?.role || 'super_admin';
-    const effective = permissions.effectivePermissions(role, row?.permissions || {});
+    const active = owner || Boolean(row?.is_active);
+    const role = owner ? 'super_admin' : active ? row?.role || 'player' : 'player';
+    const effective = active ? permissions.effectivePermissions(role, row?.permissions || {}) : [];
     return {
       ...user,
       is_owner: owner,
       role,
-      role_label: permissions.ROLES[role]?.label || role,
-      is_active: owner || Boolean(row?.is_active),
+      role_label: permissions.ROLES[role]?.label || (role === 'player' ? 'Player' : role),
+      is_active: active,
       permissions: effective,
       overrides: row?.permissions || {},
       security: surfaceSecurity(row)
@@ -1123,7 +1149,7 @@ function mePayload(req) {
     user: {
       ...publicAdminUser(req.user, access, access.security),
 
-      role: access.is_owner ? 'owner' : 'admin',
+      role: access.role,
       admin_role: access.role,
       role_label: access.role_label
     },

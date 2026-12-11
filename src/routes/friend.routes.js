@@ -3,12 +3,13 @@
 const express = require('express');
 const asyncHandler = require('../utils/asyncHandler');
 const friends = require('../controllers/friend.controller');
-const { requireAuth } = require('../middleware/auth');
+const { requireAuth, requireFullAccount } = require('../middleware/auth');
 const { validate, numericParam } = require('../middleware/validate');
 const { friendRequestSchema } = require('../validation/schemas');
 
 const router = express.Router();
-router.use(requireAuth);
+// Friends are an account-only feature.
+router.use(requireAuth, requireFullAccount);
 
 router.get('/', asyncHandler(friends.list));
 router.get('/requests', asyncHandler(friends.requests));

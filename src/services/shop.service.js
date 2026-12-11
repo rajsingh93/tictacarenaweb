@@ -36,6 +36,12 @@ async function listItems(user, type) {
   const allActive = await getActiveAvatars();
   const filtered = type && type !== 'all' ? allActive.filter((i) => i.type === type) : allActive;
 
+  if (user?.is_anonymous) {
+    return {
+      items: filtered.map((item) => shopItem(item, null))
+    };
+  }
+
   const ownedRows = await many(
     admin.from('purchased_avatars').select('avatar_id, equipped').eq('user_id', user.id),
     'Could not load your items'

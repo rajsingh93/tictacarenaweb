@@ -5,7 +5,7 @@ const multer = require('multer');
 const env = require('../config/env');
 const asyncHandler = require('../utils/asyncHandler');
 const user = require('../controllers/user.controller');
-const { optionalAuth, requireAuth } = require('../middleware/auth');
+const { optionalAuth, requireAuth, requireFullAccount } = require('../middleware/auth');
 const { validate, numericParam } = require('../middleware/validate');
 const { updateProfileSchema, usernameAvailabilitySchema } = require('../validation/schemas');
 
@@ -21,8 +21,9 @@ router.get(
   validate(usernameAvailabilitySchema, 'query'),
   asyncHandler(user.usernameAvailable)
 );
-router.post('/me/avatar', requireAuth, upload.single('image'), asyncHandler(user.uploadAvatar));
-router.get('/me/transactions', requireAuth, asyncHandler(user.transactions));
+// Custom avatars and the wallet ledger are account-only features.
+router.post('/me/avatar', requireAuth, requireFullAccount, upload.single('image'), asyncHandler(user.uploadAvatar));
+router.get('/me/transactions', requireAuth, requireFullAccount, asyncHandler(user.transactions));
 router.get('/unread', requireAuth, asyncHandler(user.unread));
 router.get('/search', requireAuth, asyncHandler(user.search));
 

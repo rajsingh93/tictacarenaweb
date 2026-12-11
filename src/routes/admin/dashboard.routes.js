@@ -11,6 +11,7 @@ const can = adminSecurity.requirePermission;
 router.get('/overview', can('dashboard.view'), asyncHandler(controller.overview));
 router.get('/analytics', can('analytics.view'), asyncHandler(controller.analytics));
 router.get('/live', can('realtime.view'), asyncHandler(controller.live));
+router.get('/live/operations', can('realtime.view'), asyncHandler(controller.liveOperations));
 router.get('/search', can('search.use'), asyncHandler(controller.search));
 router.get('/export', can('exports.run'), asyncHandler(controller.exportData));
 router.post('/live/:gameId/cancel', can('matches.live'), asyncHandler(controller.cancelLive));

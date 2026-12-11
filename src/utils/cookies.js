@@ -48,10 +48,26 @@ function clearOAuthVerifierCookie(res, req) {
   });
 }
 
+function setNamedCookie(res, name, value, maxAgeMs, req) {
+  res.cookie(name, value, cookieOptions(maxAgeMs, req));
+}
+
+function clearNamedCookie(res, name, req) {
+  const secure = isSecureRequest(req);
+  res.clearCookie(name, {
+    httpOnly: true,
+    secure,
+    sameSite: secure ? env.cookieSameSite : 'lax',
+    path: '/'
+  });
+}
+
 module.exports = {
   isSecureRequest,
   cookieOptions,
   setSessionCookie,
   clearSessionCookie,
-  clearOAuthVerifierCookie
+  clearOAuthVerifierCookie,
+  setNamedCookie,
+  clearNamedCookie
 };

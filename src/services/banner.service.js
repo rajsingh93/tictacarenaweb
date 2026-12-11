@@ -2,6 +2,8 @@
 
 const { admin, one, many } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
+const { RANK_TIERS } = require('../config/constants');
+const { normalizeRankTiers } = require('../utils/rank');
 
 let cachedActiveBanners = null;
 let activeBannersExpires = 0;
@@ -113,13 +115,14 @@ async function publicConfig() {
   publicConfigPromise = (async () => {
     try {
       const rows = await many(
-        admin.from('app_settings').select('key, value').in('key', ['maintenance', 'site', 'chat']),
+        admin.from('app_settings').select('key, value').in('key', ['maintenance', 'site', 'chat', 'game']),
         'Could not load app settings'
       );
       const map = Object.fromEntries(rows.map((row) => [row.key, row.value]));
       cachedPublicConfig = {
         site: map.site || { name: 'TicTacArena', version: '1.4.2' },
         chat: map.chat || { maxWords: 20, worldHistoryLimit: 50 },
+        ranks: normalizeRankTiers(map.game?.ranks || RANK_TIERS),
         maintenance: {
           enabled: Boolean(map.maintenance?.enabled),
           message: map.maintenance?.message || '',

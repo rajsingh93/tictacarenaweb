@@ -7,11 +7,15 @@ const notificationService = require('../services/notification.service');
 const chatService = require('../services/chat.service');
 const friendService = require('../services/friend.service');
 const userService = require('../services/user.service');
+const leaderboardService = require('../services/leaderboard.service');
+const statsService = require('../services/stats.service');
 const settingsService = require('../services/settings.service');
 const restrictionService = require('../services/restriction.service');
 const { createRateLimiter, limited } = require('./rateLimit');
 const { invalidateUserCache } = require('../middleware/auth');
-const { rankTitleForScore } = require('../utils/rank');
+const { rankTitleForScore, rankDetailsForScore } = require('../utils/rank');
+const { SESSION_USER_COLUMNS, sessionUser } = require('../utils/mappers');
+const realtime = require('./realtime');
 
 const WIN_LINES = [
   [0, 1, 2],
@@ -93,7 +97,9 @@ function playerView(user) {
     avatar_url: user.avatar_url,
     avatar_emoji: user.avatar_emoji,
     level: user.level,
-    rank_title: rankTitleForScore(user.score, user.rank_title)
+    score: Number(user.score) || 0,
+    rank_title: rankTitleForScore(user.score, user.rank_title),
+    rank: rankDetailsForScore(user.score, user.rank_title)
   };
 }
 
@@ -358,6 +364,7 @@ async function finishGame(game, result, { forfeit = false, reason = null } = {})
         : game.players.O.userId;
 
   let persisted = true;
+  const settledSnapshots = {};
   try {
     await settleWithRetry({
       p_game_key: `game:${game.id}`,
@@ -376,14 +383,41 @@ async function finishGame(game, result, { forfeit = false, reason = null } = {})
       p_score_p2: p2Reward.score,
       p_comeback_win: false
     });
-    // Coins and stats changed for both players; drop their cached sessions so
-    // the next account read reflects the settled match.
+    // Drop user, leaderboard, and public stats caches immediately so all
+    // pages and open clients receive synchronized post-match rankings.
     invalidateUserCache(game.players.X.userId);
     invalidateUserCache(game.players.O.userId);
+    const playerIds = [game.players.X.userId, game.players.O.userId];
+    leaderboardService.invalidateCache(playerIds);
+    statsService.invalidateCache();
+
+    // Fetch authoritative settled rows + global positions before notifying players
+    // so `user:update`, `game:end`, and `leaderboard:updated` never race.
+    try {
+      const [{ data }, p1Pos, p2Pos] = await Promise.all([
+        admin.from('users').select(SESSION_USER_COLUMNS).in('id', playerIds),
+        leaderboardService.userPosition(game.players.X.userId).catch(() => null),
+        leaderboardService.userPosition(game.players.O.userId).catch(() => null)
+      ]);
+      const posMap = new Map([
+        [String(game.players.X.userId), p1Pos],
+        [String(game.players.O.userId), p2Pos]
+      ]);
+      for (const row of data || []) {
+        const canonical = sessionUser({ ...row, global_rank: posMap.get(String(row.id)) ?? null });
+        settledSnapshots[String(row.id)] = canonical;
+        realtime.toUser(row.id, 'user:update', { user: canonical });
+      }
+    } catch (_) {}
+
+    realtime.broadcast('leaderboard:updated', { matchId: game.id, mode, settledAt: Date.now() });
   } catch (error) {
     persisted = false;
     console.error('[socket] match settlement failed:', error.message);
   }
+
+  const p1Settled = settledSnapshots[String(game.players.X.userId)] || null;
+  const p2Settled = settledSnapshots[String(game.players.O.userId)] || null;
 
   io.to(`game:${game.id}`).emit('game:end', {
     gameId: game.id,
@@ -397,6 +431,34 @@ async function finishGame(game, result, { forfeit = false, reason = null } = {})
     rewards: {
       player1: p1Reward,
       player2: p2Reward
+    },
+    players: {
+      player1: p1Settled ? {
+        id: p1Settled.id,
+        score: p1Settled.score,
+        rank_title: p1Settled.rank_title,
+        rank: p1Settled.rank,
+        global_rank: p1Settled.global_rank,
+        level: p1Settled.level,
+        xp: p1Settled.xp,
+        xp_to_next: p1Settled.xp_to_next,
+        wins: p1Settled.wins,
+        losses: p1Settled.losses,
+        draws: p1Settled.draws
+      } : null,
+      player2: p2Settled ? {
+        id: p2Settled.id,
+        score: p2Settled.score,
+        rank_title: p2Settled.rank_title,
+        rank: p2Settled.rank,
+        global_rank: p2Settled.global_rank,
+        level: p2Settled.level,
+        xp: p2Settled.xp,
+        xp_to_next: p2Settled.xp_to_next,
+        wins: p2Settled.wins,
+        losses: p2Settled.losses,
+        draws: p2Settled.draws
+      } : null
     }
   });
 
@@ -668,9 +730,15 @@ function setupGameHandlers(socketServer) {
       socket.emit('matchmaking:cancelled', { reason: 'CANCELLED' });
     });
 
-    socket.on('room:create', (data = {}) => {
+    socket.on('room:create', async (data = {}) => {
       if (!roomLimiter()) {
         socket.emit('room:error', { error: 'Please wait a moment before creating another room.' });
+        return;
+      }
+      try {
+        await restrictionService.assertAllowed(user.id, 'matchmaking');
+      } catch (error) {
+        socket.emit('room:error', { error: error.message });
         return;
       }
       if (hasActiveGame(user.id)) {
@@ -709,9 +777,15 @@ function setupGameHandlers(socketServer) {
       socket.emit('room:created', { code });
     });
 
-    socket.on('room:join', (data = {}) => {
+    socket.on('room:join', async (data = {}) => {
       if (!roomLimiter()) {
         socket.emit('room:error', { error: 'Please wait a moment before trying again.' });
+        return;
+      }
+      try {
+        await restrictionService.assertAllowed(user.id, 'matchmaking');
+      } catch (error) {
+        socket.emit('room:error', { error: error.message });
         return;
       }
       const code = String(data.code || '').trim().toUpperCase();
@@ -1026,7 +1100,8 @@ function setupGameHandlers(socketServer) {
       if (!match) return;
       try {
         await restrictionService.assertAllowed(user.id, 'chat');
-        const message = chatService.validateMessage(data.message);
+        const chatCfg = await settingsService.chat().catch(() => null);
+        const message = chatService.validateMessage(data.message, chatCfg?.maxWords);
         await chatService.applyModerationPolicy(message);
         io.to(`game:${match.game.id}`).emit('game:chatMessage', {
           userId: user.id,
@@ -1045,7 +1120,10 @@ function setupGameHandlers(socketServer) {
 
     socket.on('game:rematch', (data = {}) => {
       if (!rematchLimiter()) {
-        socket.emit('game:rejoinError', { error: 'Please wait before requesting another rematch.' });
+        socket.emit('game:rematchError', {
+          gameId: data?.gameId || null,
+          error: 'Please wait before requesting another rematch.'
+        });
         return;
       }
 
@@ -1058,7 +1136,17 @@ function setupGameHandlers(socketServer) {
         return;
       }
 
-      game.rematchRequests.add(String(user.id));
+      const requesterId = String(user.id);
+      if (game.rematchRequests.has(requesterId)) {
+        socket.emit('game:rematchQueued', {
+          gameId: game.id,
+          status: 'waiting',
+          requestedBy: user.id
+        });
+        return;
+      }
+
+      game.rematchRequests.add(requesterId);
       const opponentMark = String(game.players.X.userId) === String(user.id) ? 'O' : 'X';
       const opponent = game.players[opponentMark];
 
@@ -1086,7 +1174,8 @@ function setupGameHandlers(socketServer) {
 
       if (!firstSocket || !secondSocket) {
         game.rematchRequests.clear();
-        socket.emit('game:rejoinError', { error: 'Your opponent disconnected. Start a new match.' });
+        const errPayload = { gameId: game.id, error: 'Your opponent disconnected. Start a new match.' };
+        socket.emit('game:rematchUnavailable', errPayload);
         return;
       }
 
@@ -1094,7 +1183,10 @@ function setupGameHandlers(socketServer) {
       if (!reservePair(oldO.userId, oldX.userId)) {
         game.rematchStarting = false;
         game.rematchRequests.clear();
-        socket.emit('game:rejoinError', { error: 'A rematch could not be started. Please try again.' });
+        socket.emit('game:rematchError', {
+          gameId: game.id,
+          error: 'A rematch could not be started. Please try again.'
+        });
         return;
       }
 
@@ -1103,14 +1195,46 @@ function setupGameHandlers(socketServer) {
         first: { socket: firstSocket, userId: oldO.userId },
         second: { socket: secondSocket, userId: oldX.userId }
       })
+        .then((started) => {
+          if (started) return;
+          game.rematchRequests.clear();
+          const errPayload = { gameId: game.id, error: 'Your opponent disconnected. Start a new match.' };
+          if (firstSocket?.connected) firstSocket.emit('game:rematchUnavailable', errPayload);
+          if (secondSocket?.connected) secondSocket.emit('game:rematchUnavailable', errPayload);
+        })
         .catch((error) => {
           console.error('[socket] rematch failed:', error.message);
-          socket.emit('game:rejoinError', { error: 'Could not start the rematch.' });
+          const errPayload = { gameId: game.id, error: 'Could not start the rematch.' };
+          if (firstSocket?.connected) firstSocket.emit('game:rematchError', errPayload);
+          if (secondSocket?.connected) secondSocket.emit('game:rematchError', errPayload);
         })
         .finally(() => {
           game.rematchStarting = false;
           releasePair(oldO.userId, oldX.userId);
         });
+    });
+
+    socket.on('game:exitLobby', (data = {}) => {
+      const match = gameForUser(data.gameId, user.id, { allowFinished: true });
+      if (!match) return;
+      const { game } = match;
+      if (!game.finished) return;
+
+      const leaverId = String(user.id);
+      game.rematchRequests.delete(leaverId);
+
+      const opponentMark = String(game.players.X.userId) === leaverId ? 'O' : 'X';
+      const opponent = game.players[opponentMark];
+      if (opponent && game.rematchRequests.has(String(opponent.userId))) {
+        game.rematchRequests.clear();
+        presence.socketsFor(opponent.userId).forEach((socketId) => {
+          io.to(socketId).emit('game:rematchUnavailable', {
+            gameId: game.id,
+            error: `${user.username || 'Your opponent'} exited to the lobby.`
+          });
+        });
+      }
+      socket.leave(`game:${game.id}`);
     });
 
     socket.on('disconnect', () => {
@@ -1245,4 +1369,15 @@ function activeState() {
   };
 }
 
-module.exports = { setupGameHandlers, activeState, liveGames, cancelLiveGame };
+// Queue metadata for the operations console. No socket ids leave the server.
+function matchmakingSnapshot() {
+  const now = Date.now();
+  return matchmakingQueue.map((entry, index) => ({
+    position: index + 1,
+    userId: entry.userId,
+    joinedAt: new Date(entry.joinedAt).toISOString(),
+    waitingSeconds: Math.max(0, Math.floor((now - entry.joinedAt) / 1000))
+  }));
+}
+
+module.exports = { setupGameHandlers, activeState, liveGames, cancelLiveGame, matchmakingSnapshot };

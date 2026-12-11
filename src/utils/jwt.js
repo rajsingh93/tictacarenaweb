@@ -21,6 +21,10 @@ function verify(token) {
   }
 }
 
+function decode(token) {
+  return jwt.decode(token);
+}
+
 function signSession(user) {
   return sign(
     {
@@ -34,8 +38,10 @@ function signSession(user) {
   );
 }
 
-function signSignupToken({ authUserId, email, username }) {
-  return sign({ authUserId, email, username, purpose: 'signup' }, '24h');
+function signSignupToken({ authUserId, email, username, returnTo }) {
+  const payload = { authUserId, email, username, purpose: 'signup' };
+  if (returnTo) payload.returnTo = returnTo;
+  return sign(payload, '24h');
 }
 
 function verifySignupToken(token) {
@@ -44,4 +50,4 @@ function verifySignupToken(token) {
   return payload;
 }
 
-module.exports = { sign, verify, signSession, signSignupToken, verifySignupToken };
+module.exports = { sign, verify, decode, signSession, signSignupToken, verifySignupToken };

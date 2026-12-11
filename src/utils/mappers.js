@@ -1,19 +1,19 @@
 'use strict';
 
-const { rankTitleForScore } = require('./rank');
+const { rankTitleForScore, rankDetailsForScore } = require('./rank');
 
 const SESSION_USER_COLUMNS =
-  'id, username, email, avatar_url, avatar_emoji, bio, level, xp, xp_to_next, coins, wins, losses, draws, score, rank_title, is_admin, is_verified, email_verified, is_online, last_seen, last_login_date, login_streak, created_at';
+  'id, username, email, avatar_url, avatar_emoji, bio, level, xp, xp_to_next, coins, wins, losses, draws, score, rank_title, is_admin, is_verified, email_verified, is_online, last_seen, last_login_date, login_streak, created_at, is_anonymous, guest_upgrade_email, guest_upgrade_username';
 // XP progress is private: public profiles only expose the level reached. The
 // own account still gets xp/xp_to_next from SESSION_USER_COLUMNS.
 const PUBLIC_USER_COLUMNS =
   'id, username, avatar_url, avatar_emoji, bio, level, wins, losses, draws, score, rank_title, is_admin, is_verified, is_online, last_seen, created_at';
 const FRIEND_COLUMNS = 'id, username, avatar_url, avatar_emoji, level, score, rank_title, is_online, last_seen, last_login_date';
 const SEARCH_COLUMNS = 'id, username, avatar_url, avatar_emoji, level, score, rank_title';
-const CHAT_FRIEND_COLUMNS = 'id, username, avatar_url, avatar_emoji, is_online';
+const CHAT_FRIEND_COLUMNS = 'id, username, avatar_url, avatar_emoji, is_online, last_seen';
 
 const ADMIN_USER_COLUMNS =
-  'id, username, email, avatar_url, avatar_emoji, level, xp, xp_to_next, coins, wins, losses, draws, score, rank_title, is_admin, is_banned, is_online, created_at';
+  'id, username, email, avatar_url, avatar_emoji, bio, level, xp, xp_to_next, coins, wins, losses, draws, score, rank_title, is_admin, is_banned, banned_until, ban_reason, is_online, is_verified, verification_note, last_seen, created_at';
 
 const SETTINGS_FIELDS = [
   'sound',
@@ -32,10 +32,16 @@ const SETTINGS_FIELDS = [
 
 function sessionUser(user) {
   if (!user) return null;
+  const anonymous = Boolean(user.is_anonymous);
+  const verifiedEmail = !anonymous && Boolean(user.email_verified);
+  const rawEmail = String(user.email || '').trim();
+  const safeEmail =
+    anonymous || /@guest\.tictacarena\.invalid$/i.test(rawEmail) ? null : rawEmail || null;
+  const adminFlag = verifiedEmail && Boolean(user.is_admin);
   return {
     id: user.id,
     username: user.username,
-    email: user.email,
+    email: safeEmail,
     avatar_url: user.avatar_url,
     avatar_emoji: user.avatar_emoji,
     bio: user.bio,
@@ -46,11 +52,20 @@ function sessionUser(user) {
     wins: user.wins,
     losses: user.losses,
     draws: user.draws,
-    score: user.score,
+    score: Number(user.score) || 0,
     rank_title: rankTitleForScore(user.score, user.rank_title),
-    is_admin: Boolean(user.is_admin),
-    is_verified: Boolean(user.is_verified),
-    email_verified: Boolean(user.email_verified),
+    rank: rankDetailsForScore(user.score, user.rank_title),
+    global_rank: user.global_rank ?? null,
+    is_admin: adminFlag,
+    is_verified: !anonymous && verifiedEmail && Boolean(user.is_verified),
+    email_verified: verifiedEmail,
+    is_anonymous: anonymous,
+    guest: anonymous,
+    role: user.role || (anonymous ? 'guest' : adminFlag ? 'admin' : 'player'),
+    account_type: user.account_type || (anonymous ? 'guest' : adminFlag ? 'admin' : 'verified'),
+    ...(user.permissions ? { permissions: user.permissions } : {}),
+    guest_upgrade_email: user.guest_upgrade_email || null,
+    guest_upgrade_username: user.guest_upgrade_username || null,
     is_online: Boolean(user.is_online),
     last_seen: user.last_seen,
     last_login_date: user.last_login_date,
@@ -71,8 +86,10 @@ function publicPlayer(user, { includeCoins = false } = {}) {
     wins: user.wins,
     losses: user.losses,
     draws: user.draws,
-    score: user.score,
+    score: Number(user.score) || 0,
     rank_title: rankTitleForScore(user.score, user.rank_title),
+    rank: rankDetailsForScore(user.score, user.rank_title),
+    global_rank: user.global_rank ?? null,
     is_admin: Boolean(user.is_admin),
     is_verified: Boolean(user.is_verified),
     is_online: Boolean(user.is_online),
@@ -91,7 +108,9 @@ function friendCard(user) {
     avatar_url: user.avatar_url,
     avatar_emoji: user.avatar_emoji,
     level: user.level,
+    score: Number(user.score) || 0,
     rank_title: rankTitleForScore(user.score, user.rank_title),
+    rank: rankDetailsForScore(user.score, user.rank_title),
     is_online: Boolean(user.is_online),
     last_seen: user.last_seen,
     last_login_date: user.last_login_date
@@ -106,7 +125,9 @@ function searchCard(user) {
     avatar_url: user.avatar_url,
     avatar_emoji: user.avatar_emoji,
     level: user.level,
-    rank_title: rankTitleForScore(user.score, user.rank_title)
+    score: Number(user.score) || 0,
+    rank_title: rankTitleForScore(user.score, user.rank_title),
+    rank: rankDetailsForScore(user.score, user.rank_title)
   };
 }
 
@@ -117,11 +138,13 @@ function chatFriend(user) {
     username: user.username,
     avatar_url: user.avatar_url,
     avatar_emoji: user.avatar_emoji,
-    is_online: Boolean(user.is_online)
+    is_online: Boolean(user.is_online),
+    last_seen: user.last_seen || null
   };
 }
 
 function ladderEntry(player) {
+  const ratingScore = Number(player.rating_score ?? player.rating ?? player.score) || 0;
   return {
     globalRank: player.globalRank ?? player.rank ?? null,
     id: player.id,
@@ -129,28 +152,34 @@ function ladderEntry(player) {
     avatar_url: player.avatar_url,
     avatar_emoji: player.avatar_emoji,
     level: player.level,
-    rank_title: rankTitleForScore(player.score, player.rank_title),
+    rank_title: rankTitleForScore(ratingScore, player.rank_title),
+    rank: rankDetailsForScore(ratingScore, player.rank_title),
+    rating: ratingScore,
     wins: player.wins,
     losses: player.losses,
     draws: player.draws,
-    score: player.score,
+    score: Number(player.score) || 0,
     is_online: Boolean(player.is_online)
   };
 }
 
 function ladderSelf(user) {
   if (!user) return null;
+  const ratingScore = Number(user.rating_score ?? user.score) || 0;
   return {
     id: user.id,
     username: user.username,
     avatar_url: user.avatar_url,
     avatar_emoji: user.avatar_emoji,
-    level: user.level,
-    rank_title: rankTitleForScore(user.score, user.rank_title),
-    wins: user.wins,
-    losses: user.losses,
-    draws: user.draws,
-    score: user.score,
+    level: Number(user.level) || 1,
+    rank_title: rankTitleForScore(ratingScore, user.rank_title),
+    rank: rankDetailsForScore(ratingScore, user.rank_title),
+    wins: Number(user.wins) || 0,
+    losses: Number(user.losses) || 0,
+    draws: Number(user.draws) || 0,
+    score: Number(user.score) || 0,
+    rating_score: ratingScore,
+    period_score: user.period_score !== undefined ? Number(user.period_score) || 0 : null,
     is_online: Boolean(user.is_online)
   };
 }
@@ -276,9 +305,14 @@ function chatListEntry(chat) {
     avatar_url: chat.avatar_url,
     avatar_emoji: chat.avatar_emoji,
     is_online: Boolean(chat.is_online),
+    last_seen: chat.show_presence === false ? null : chat.last_seen || null,
+    show_presence: chat.show_presence !== false,
     last_message: chat.last_message,
     last_message_time: chat.last_message_time,
-    unread_count: Number(chat.unread_count) || 0
+    unread_count: Number(chat.unread_count) || 0,
+    archived: Boolean(chat.archived),
+    pinned: Boolean(chat.pinned),
+    muted: Boolean(chat.muted)
   };
 }
 
@@ -324,7 +358,18 @@ function adminUserCard(user) {
 }
 
 function adminUserDetail(user) {
-  return { ...adminUserCard(user), xp: user.xp, xp_to_next: user.xp_to_next, score: user.score };
+  return {
+    ...adminUserCard(user),
+    xp: user.xp,
+    xp_to_next: user.xp_to_next,
+    score: user.score,
+    bio: user.bio,
+    is_verified: Boolean(user.is_verified),
+    verification_note: user.verification_note,
+    banned_until: user.banned_until,
+    ban_reason: user.ban_reason,
+    last_seen: user.last_seen
+  };
 }
 
 module.exports = {

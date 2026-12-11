@@ -3,7 +3,7 @@
 const { admin, many, rpc } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
 const { ladderEntry, ladderSelf } = require('../utils/mappers');
-const { rankTitleForScore } = require('../utils/rank');
+const { rankTitleForScore, rankDetailsForScore } = require('../utils/rank');
 
 const TYPES = ['global', 'weekly', 'monthly', 'friends'];
 const MAX_PLAYERS = 50;
@@ -12,31 +12,61 @@ const LADDER_CACHE = new Map();
 const LADDER_PROMISES = new Map();
 const LADDER_CACHE_TTL = 30 * 1000;
 
-// Weekly and monthly rows carry period points in `score`; rank is based on the
-// player's overall rating, so resolve that separately before assigning a tier.
-async function applyRatingRanks(players, selected) {
-  if (!players.length || (selected !== 'weekly' && selected !== 'monthly')) return players;
-  try {
-    const rows = await many(
-      admin
-        .from('users')
-        .select('id, score, rank_title')
-        .in('id', players.map((player) => player.id)),
-      'Could not load player ratings'
-    );
-    const byId = new Map(rows.map((row) => [String(row.id), row]));
-    return players.map((player) => {
-      const row = byId.get(String(player.id));
-      if (!row) return player;
-      return {
-        ...player,
-        rating: row.score,
-        rank_title: rankTitleForScore(row.score, player.rank_title)
-      };
+const POS_CACHE = new Map();
+const POS_PROMISES = new Map();
+const POS_CACHE_TTL = 15 * 1000;
+
+function normalizePositions(players) {
+  const seenIds = new Set();
+  const list = [];
+  for (const player of players || []) {
+    const idKey = String(player?.id ?? '');
+    if (!idKey || seenIds.has(idKey)) continue;
+    seenIds.add(idKey);
+    list.push({
+      ...player,
+      globalRank: list.length + 1
     });
-  } catch {
-    return players;
   }
+  return list;
+}
+
+// Weekly and monthly rows carry period points in `score`; rank is based on the
+// player's overall rating (`rating_score`), resolved cleanly without stale overrides.
+async function applyRatingRanks(players, selected) {
+  const normalized = normalizePositions(players);
+  if (!normalized.length || (selected !== 'weekly' && selected !== 'monthly')) {
+    return normalized;
+  }
+
+  const missingIds = normalized
+    .filter((p) => p.rating === undefined || p.rating === null)
+    .map((p) => p.id);
+
+  let rows = [];
+  if (missingIds.length) {
+    try {
+      rows = await many(
+        admin.from('users').select('id, score, rank_title').in('id', missingIds),
+        'Could not load player ratings'
+      );
+    } catch {
+      rows = [];
+    }
+  }
+
+  const byId = new Map(rows.map((row) => [String(row.id), row]));
+  return normalized.map((player) => {
+    const row = byId.get(String(player.id));
+    if (!row) return player;
+    const ratingScore = Number(row.score) || 0;
+    return {
+      ...player,
+      rating: ratingScore,
+      rank_title: rankTitleForScore(ratingScore, player.rank_title),
+      rank: rankDetailsForScore(ratingScore, player.rank_title)
+    };
+  });
 }
 
 async function fetchCachedLadder(selected) {
@@ -78,6 +108,51 @@ async function topPlayers(type = 'global', limit = 5) {
   }
 }
 
+async function userPosition(userId) {
+  const idNum = Number(userId);
+  if (!Number.isInteger(idNum) || idNum <= 0) return null;
+
+  const key = String(idNum);
+  const cached = POS_CACHE.get(key);
+  if (cached && Date.now() - cached.at < POS_CACHE_TTL) {
+    return cached.rank;
+  }
+
+  const cachedGlobal = LADDER_CACHE.get('global');
+  if (cachedGlobal && Date.now() - cachedGlobal.at < LADDER_CACHE_TTL) {
+    const hit = cachedGlobal.players.find((p) => String(p.id) === key);
+    if (hit?.globalRank) {
+      POS_CACHE.set(key, { rank: Number(hit.globalRank), at: Date.now() });
+      return Number(hit.globalRank);
+    }
+  }
+
+  if (POS_PROMISES.has(key)) return POS_PROMISES.get(key);
+
+  const promise = (async () => {
+    try {
+      const rank = await rpc(
+        'get_user_leaderboard_rank',
+        { p_user_id: idNum },
+        'Could not resolve player rank'
+      );
+      const value = Number.isInteger(Number(rank)) && Number(rank) > 0 ? Number(rank) : null;
+      if (POS_CACHE.size >= 1000) {
+        const oldest = POS_CACHE.keys().next().value;
+        if (oldest !== undefined) POS_CACHE.delete(oldest);
+      }
+      POS_CACHE.set(key, { rank: value, at: Date.now() });
+      return value;
+    } catch {
+      return null;
+    } finally {
+      POS_PROMISES.delete(key);
+    }
+  })();
+  POS_PROMISES.set(key, promise);
+  return promise;
+}
+
 async function get(user, type) {
   const selected = TYPES.includes(type) ? type : 'global';
   if ((!user || !user.id) && selected !== 'friends') {
@@ -102,17 +177,30 @@ async function get(user, type) {
   if (selected !== 'friends') {
     LADDER_CACHE.set(selected, { players, at: Date.now() });
   }
+  const myRank = data.myRank ?? null;
+  if (selected === 'global' && user?.id) {
+    POS_CACHE.set(String(user.id), { rank: myRank ? Number(myRank) : null, at: Date.now() });
+  }
   return {
     type: selected,
     players,
-    myRank: data.myRank ?? null,
+    myRank,
     myUser: user ? ladderSelf(data.myUser) : null
   };
 }
 
-function invalidateCache() {
+function invalidateCache(userIds = null) {
   LADDER_CACHE.clear();
   LADDER_PROMISES.clear();
+  if (Array.isArray(userIds) && userIds.length) {
+    userIds.forEach((id) => {
+      POS_CACHE.delete(String(id));
+      POS_PROMISES.delete(String(id));
+    });
+  } else {
+    POS_CACHE.clear();
+    POS_PROMISES.clear();
+  }
 }
 
-module.exports = { get, topPlayers, invalidateCache, MAX_PLAYERS };
+module.exports = { get, topPlayers, userPosition, invalidateCache, MAX_PLAYERS };

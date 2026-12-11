@@ -4,6 +4,7 @@ const { admin, one, many, count, rpc } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
 const { SESSION_USER_COLUMNS, sessionUser, notificationView } = require('../utils/mappers');
 const { cleanText, cleanMultiline, escapeLike } = require('../utils/sanitize');
+const realtime = require('../socket/realtime');
 
 const NOTIF_COLUMNS = 'id, type, title, description, reward_coins, reward_claimed, is_read, action_data, created_at';
 
@@ -149,7 +150,12 @@ async function create({ userId, type = 'system', title, description, actionData 
     .select(NOTIF_COLUMNS)
     .single();
   if (error) return null;
-  return toRow(data);
+  const view = toRow(data);
+  realtime.toUser(userId, 'notification:new', {
+    notification: view,
+    unread: true
+  });
+  return view;
 }
 
 async function createMany(userIds, payload) {
@@ -167,6 +173,7 @@ async function createMany(userIds, payload) {
     admin.from('notifications').insert(rows).select('id'),
     'Could not deliver notifications'
   );
+  realtime.toUsers(unique, 'notifications:refresh', {});
   return inserted.length;
 }
 
@@ -182,7 +189,9 @@ async function broadcast({ title, description, type = 'system', rewardCoins = 0,
     },
     'Could not deliver the announcement'
   );
-  return Number(sent) || 0;
+  const delivered = Number(sent) || 0;
+  if (delivered > 0) realtime.broadcast('notifications:refresh', { broadcast: true });
+  return delivered;
 }
 
 async function markRead(userId, id) {
@@ -198,7 +207,11 @@ async function markRead(userId, id) {
       .maybeSingle(),
     'Could not mark the notification as read'
   );
-  if (row) return { message: 'Marked as read', notification: toRow(row) };
+  if (row) {
+    const view = toRow(row);
+    realtime.toUser(userId, 'notification:updated', { id: Number(id), notification: view });
+    return { message: 'Marked as read', notification: view };
+  }
 
   const existing = await one(
     admin.from('notifications').select(NOTIF_COLUMNS).eq('id', id).eq('user_id', userId).maybeSingle(),
@@ -218,6 +231,7 @@ async function markAllRead(userId, category) {
   if (category === 'mail') query = query.in('type', ['reward', 'system']);
   if (category === 'game') query = query.in('type', ['friend', 'match']);
   const rows = await many(query.select('id'), 'Could not mark notifications as read');
+  if (rows.length) realtime.toUser(userId, 'notifications:refresh', { all: true });
   return { message: 'All notifications marked as read', updated: rows.length };
 }
 
@@ -247,6 +261,7 @@ async function remove(userId, id) {
     'Could not delete the notification'
   );
   if (!row) throw ApiError.notFound('NOTIFICATION_NOT_FOUND', 'Notification not found');
+  realtime.toUser(userId, 'notification:removed', { id: Number(id) });
   return { message: 'Notification deleted' };
 }
 
@@ -270,11 +285,14 @@ async function claim(userId, id) {
     'Could not refresh your account'
   );
 
+  const user = sessionUser(refreshed);
+  realtime.toUser(userId, 'notification:updated', { id: Number(id), reward_claimed: true });
+  realtime.toUser(userId, 'user:update', { user });
   return {
     message: 'Reward claimed',
     coins: result?.coins ?? refreshed.coins,
     amount: result?.amount ?? row.reward_coins,
-    user: sessionUser(refreshed)
+    user
   };
 }
 

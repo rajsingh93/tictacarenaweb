@@ -13,12 +13,15 @@ const {
 const {
   signupSchema,
   loginSchema,
+  guestUpgradeSchema,
+  guestVerifySchema,
   verificationSchema,
   forgotPasswordSchema,
   resetPasswordSchema,
   changePasswordSchema,
   deleteAccountSchema
 } = require('../validation/schemas');
+const { requireFullAccount } = require('../middleware/auth');
 
 const router = express.Router();
 
@@ -36,18 +39,41 @@ router.post(
   validate(verificationSchema),
   asyncHandler(auth.resendVerification)
 );
-router.post('/login', authLimiter, validate(loginSchema), asyncHandler(auth.login));
+router.post('/login', authLimiter, optionalAuth, validate(loginSchema), asyncHandler(auth.login));
+
+// Guest (anonymous) accounts: start, upgrade, verify, resend and status.
+router.post('/guest', authLimiter, optionalAuth, asyncHandler(auth.startGuest));
+router.post('/guest/upgrade', authLimiter, requireAuth, validate(guestUpgradeSchema), asyncHandler(auth.upgradeGuest));
+router.post(
+  '/guest/verify',
+  verificationStatusLimiter,
+  optionalAuth,
+  validate(guestVerifySchema),
+  asyncHandler(auth.verifyGuestUpgrade)
+);
+router.post(
+  '/guest/resend',
+  authLimiter,
+  resendVerificationLimiter,
+  requireAuth,
+  asyncHandler(auth.resendGuestUpgrade)
+);
+router.get('/guest/status', requireAuth, asyncHandler(auth.guestStatus));
+router.get('/guest/google', authLimiter, requireAuth, asyncHandler(auth.guestGoogleStart));
+router.get('/guest/google/callback', asyncHandler(auth.guestGoogleCallback));
 router.post('/forgot-password', authLimiter, validate(forgotPasswordSchema), asyncHandler(auth.forgotPassword));
 router.post('/reset-password', authLimiter, validate(resetPasswordSchema), asyncHandler(auth.resetPassword));
 
-router.get('/google', authLimiter, asyncHandler(auth.googleStart));
+router.get('/google', authLimiter, optionalAuth, asyncHandler(auth.googleStart));
 router.get('/google/callback', asyncHandler(auth.googleCallback));
 
 router.post('/logout', optionalAuth, asyncHandler(auth.logout));
+router.get('/session', optionalAuth, asyncHandler(auth.session));
 router.get('/me', requireAuth, asyncHandler(auth.me));
 router.post(
   '/change-password',
   requireAuth,
+  requireFullAccount,
   authLimiter,
   validate(changePasswordSchema),
   asyncHandler(auth.changePassword)

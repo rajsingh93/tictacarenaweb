@@ -2,11 +2,13 @@
 
 const { Server } = require('socket.io');
 const env = require('../config/env');
-const { loadUserFromToken } = require('../middleware/auth');
+const { loadUserFromToken, applyAccessContext } = require('../middleware/auth');
 const { originAllowed } = require('../utils/origin');
+const { rankTitleForScore, rankDetailsForScore } = require('../utils/rank');
 const presence = require('./presence');
 const { setupGameHandlers, activeState, liveGames, cancelLiveGame } = require('./game');
 const { setupChatHandlers } = require('./chat');
+const realtime = require('./realtime');
 
 function parseCookies(header = '') {
   return header.split(';').reduce((acc, part) => {
@@ -43,13 +45,18 @@ async function authenticateSocket(socket) {
   try {
     user = await loadUserFromToken(token);
   } catch (error) {
-    throw new Error(error?.message || 'Unauthorized');
+    if (error?.status === 401 || error?.status === 403) {
+      throw new Error(error.message || 'Unauthorized');
+    }
+    throw new Error('Temporary connection error — please try again');
   }
   if (user.is_bot) throw new Error('Bot accounts cannot connect');
-  if (user.email_verified !== true) {
+  // Anonymous guests may play and use world chat. Account-only features are
+  // blocked by the REST routes and socket handlers, not by the connection.
+  if (user.email_verified !== true && user.is_anonymous !== true) {
     throw new Error('Please verify your email address before connecting');
   }
-  return user;
+  return applyAccessContext(user);
 }
 
 function createSocketServer(httpServer) {
@@ -86,6 +93,7 @@ function createSocketServer(httpServer) {
   });
 
   presence.attach(io);
+  realtime.setIo(io);
 
   io.on('connection', (socket) => {
     presence.attachSocket(socket);
@@ -94,7 +102,12 @@ function createSocketServer(httpServer) {
       user: {
         id: socket.user.id,
         username: socket.user.username,
-        is_admin: Boolean(socket.user.is_admin)
+        is_anonymous: Boolean(socket.user.is_anonymous),
+        role: socket.user.role,
+        is_admin: Boolean(socket.user.is_admin),
+        score: Number(socket.user.score) || 0,
+        rank_title: rankTitleForScore(socket.user.score, socket.user.rank_title),
+        rank: rankDetailsForScore(socket.user.score, socket.user.rank_title)
       }
     });
     socket.emit('onlineCount', presence.count());

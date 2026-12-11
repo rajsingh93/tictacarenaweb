@@ -7,6 +7,7 @@ const { FRIEND_COLUMNS, friendCard } = require('../utils/mappers');
 
 const FRIEND_LIST_LIMIT = 100;
 const notificationService = require('./notification.service');
+const realtime = require('../socket/realtime');
 
 async function relationship(userId, otherId) {
   return one(
@@ -173,6 +174,11 @@ async function sendRequest(user, target) {
       description: `${user.username} accepted your friend request!`,
       actionData: { friend_id: user.id }
     });
+    realtime.toUsers([user.id, target.id], 'friends:updated', {
+      status: 'accepted',
+      userId: user.id,
+      friendId: target.id
+    });
     return { message: `You are now friends with ${target.username}`, request };
   }
 
@@ -184,6 +190,12 @@ async function sendRequest(user, target) {
       description: `${user.username} sent you a friend request.`,
       actionData: { request_id: request.id, friend_id: user.id }
     });
+    realtime.toUsers([user.id, target.id], 'friends:updated', {
+      status: 'pending',
+      userId: user.id,
+      friendId: target.id
+    });
+    realtime.toUser(target.id, 'friends:requests', { from: user.id, username: user.username });
   }
 
   return { message: `Friend request sent to ${target.username}`, request };
@@ -223,6 +235,11 @@ async function acceptRequest(user, senderId) {
       actionData: { friend_id: user.id }
     });
   }
+  realtime.toUsers([user.id, id], 'friends:updated', {
+    status: 'accepted',
+    userId: user.id,
+    friendId: id
+  });
 
   return { message: result?.duplicate ? 'You are already friends' : 'Friend request accepted' };
 }
@@ -237,6 +254,11 @@ async function removeFriend(user, otherId) {
     { p_user_id: user.id, p_other_id: id },
     'Could not remove that friend'
   );
+  realtime.toUsers([user.id, id], 'friends:updated', {
+    status: 'removed',
+    userId: user.id,
+    friendId: id
+  });
   return { message: 'Friend removed' };
 }
 
@@ -251,6 +273,11 @@ async function declineRequest(user, otherId) {
     { p_user_id: user.id, p_other_id: id },
     'Could not update the friend request'
   );
+  realtime.toUsers([user.id, id], 'friends:updated', {
+    status: 'declined',
+    userId: user.id,
+    friendId: id
+  });
 
   return { message: result?.cancelled ? 'Friend request cancelled' : 'Friend request declined' };
 }
@@ -265,6 +292,11 @@ async function blockUser(user, otherId) {
     { p_user_id: user.id, p_target_id: id },
     'Could not block that player'
   );
+  realtime.toUsers([user.id, id], 'friends:updated', {
+    status: 'blocked',
+    userId: user.id,
+    friendId: id
+  });
 
   return {
     message: 'User blocked',
@@ -281,6 +313,11 @@ async function unblockUser(user, otherId) {
     { p_user_id: user.id, p_target_id: id },
     'Could not unblock that player'
   );
+  realtime.toUsers([user.id, id], 'friends:updated', {
+    status: 'unblocked',
+    userId: user.id,
+    friendId: id
+  });
   return { message: 'User unblocked' };
 }
 

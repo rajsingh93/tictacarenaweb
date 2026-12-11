@@ -98,7 +98,10 @@ async function userDetail(id) {
     ).catch(() => []),
     Promise.resolve(safeLiveGames().filter((game) => game.players?.some((player) => String(player.id) === String(userId))))
   ]);
-  const sessions = security
+  // A revoked security row must not surface as an active role. Treat it the
+  // same as no admin identity so badges and role fields cannot go stale.
+  const activeSecurity = security?.is_active ? security : null;
+  const sessions = activeSecurity
     ? await adminSecurity.listSessions(userId, { limit: 10 }).catch(() => [])
     : [];
 
@@ -109,7 +112,7 @@ async function userDetail(id) {
       is_verified: Boolean(verification?.is_verified),
       note: verification?.verification_note || null
     },
-    security,
+    security: activeSecurity,
     restrictions,
     loginEvents,
     reports,
