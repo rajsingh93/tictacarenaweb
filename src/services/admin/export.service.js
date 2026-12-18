@@ -71,6 +71,51 @@ async function globalSearch(access, query = {}) {
     if (rows.length) groups.push({ type: 'disputes', label: 'Disputes', items: rows.map((row) => ({ id: row.id, title: `Match #${row.match_id}`, subtitle: row.reason, href: `#/matches?dispute=${row.id}` })) });
   }
 
+  if (can('platform.view')) {
+    const incidents = await many(
+      admin
+        .from('platform_incidents')
+        .select('id, title, status, severity')
+        .or(`title.ilike.%${term}%,component.ilike.%${term}%,summary.ilike.%${term}%`)
+        .order('started_at', { ascending: false })
+        .limit(5),
+      'Could not search incidents'
+    ).catch(() => []);
+    if (incidents.length) {
+      groups.push({
+        type: 'incidents',
+        label: 'Incidents',
+        items: incidents.map((row) => ({
+          id: row.id,
+          title: row.title,
+          subtitle: `${row.severity} · ${row.status}`,
+          href: `#/incidents/${row.id}`
+        }))
+      });
+    }
+
+    const domains = await many(
+      admin
+        .from('platform_domains')
+        .select('id, host, label, last_status')
+        .or(`host.ilike.%${term}%,label.ilike.%${term}%`)
+        .limit(5),
+      'Could not search monitored domains'
+    ).catch(() => []);
+    if (domains.length) {
+      groups.push({
+        type: 'domains',
+        label: 'Monitored endpoints',
+        items: domains.map((row) => ({
+          id: row.id,
+          title: row.label || row.host,
+          subtitle: `${row.host} · ${row.last_status || 'unknown'}`,
+          href: '#/domains'
+        }))
+      });
+    }
+  }
+
   return { query: term, groups };
 }
 

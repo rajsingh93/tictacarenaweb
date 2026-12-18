@@ -2,7 +2,7 @@
 
 const { admin, one, many, rpc } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
-const { SESSION_USER_COLUMNS, matchSummary, matchDetail, sessionUser } = require('../utils/mappers');
+const { minimalSessionUser, matchSummary, matchDetail } = require('../utils/mappers');
 const settingsService = require('./settings.service');
 const leaderboardService = require('./leaderboard.service');
 const statsService = require('./stats.service');
@@ -24,22 +24,33 @@ const HISTORY_LIMIT = 10;
 // bounded maximum instead of changing what the history page receives.
 const HISTORY_MAX = 20;
 
-async function history(user, { limit = HISTORY_LIMIT } = {}) {
+async function history(user, { limit = HISTORY_LIMIT, offset = 0, slim = false } = {}) {
   const size = Math.min(Math.max(Number(limit) || HISTORY_LIMIT, 1), HISTORY_MAX);
+  const start = Math.max(Number(offset) || 0, 0);
+  const compact = slim === true || slim === '1' || slim === 'true';
+  const playerJoin = compact
+    ? 'player1:users!matches_player1_id_fkey(username), player2:users!matches_player2_id_fkey(username)'
+    : MATCH_PLAYER_JOIN;
   const rows = await many(
     admin
       .from('match_history')
-      .select(`match:matches!match_history_match_id_fkey(${MATCH_COLUMNS}, ${MATCH_PLAYER_JOIN})`)
+      .select(`match:matches!match_history_match_id_fkey(${MATCH_COLUMNS}, ${playerJoin})`)
       .eq('user_id', user.id)
       .order('created_at', { ascending: false })
       .order('id', { ascending: false })
-      .limit(size),
+      .range(start, start + size),
     'Could not load your match history'
   );
+  const page = rows.slice(0, size);
 
   return {
-    matches: rows.map((row) => row.match).filter(Boolean).map((row) => matchSummary(row, user.id)),
-    limit: size
+    matches: page
+      .map((row) => row.match)
+      .filter(Boolean)
+      .map((row) => matchSummary(row, user.id, { slim: compact })),
+    hasMore: rows.length > size,
+    limit: size,
+    offset: start
   };
 }
 
@@ -111,12 +122,23 @@ function validateBoard(boardState, claimedResult) {
   }
 }
 
+let botUserCache = null;
+let botUserCacheAt = 0;
+const BOT_CACHE_TTL_MS = 10 * 60 * 1000;
+
 async function botUser() {
+  if (botUserCache && Date.now() - botUserCacheAt < BOT_CACHE_TTL_MS) {
+    return botUserCache;
+  }
   const existing = await one(
     admin.from('users').select('id, username').eq('username', BOT_USERNAME).maybeSingle(),
     'Could not load the training bot'
   );
-  if (existing) return existing;
+  if (existing) {
+    botUserCache = existing;
+    botUserCacheAt = Date.now();
+    return existing;
+  }
   throw new ApiError(503, 'TRAINING_UNAVAILABLE', 'Training mode is not available right now');
 }
 
@@ -186,13 +208,14 @@ async function trainingResult(user, input) {
   leaderboardService.invalidateCache([user.id]);
   statsService.invalidateCache();
 
-  const [refreshed, globalRank] = await Promise.all([
-    one(
-      admin.from('users').select(SESSION_USER_COLUMNS).eq('id', user.id).single(),
-      'Could not refresh your account'
-    ),
-    leaderboardService.userPosition(user.id).catch(() => null)
-  ]);
+  const refreshed = await one(
+    admin
+      .from('users')
+      .select('id, username, avatar_url, avatar_emoji, level, xp, xp_to_next, coins, score, rank_title, is_admin, is_verified, email_verified, is_anonymous, guest_upgrade_email, guest_upgrade_username')
+      .eq('id', user.id)
+      .single(),
+    'Could not refresh your account'
+  );
 
   return {
     message: rewardCapped
@@ -201,7 +224,7 @@ async function trainingResult(user, input) {
     result: input.result,
     rewards: { xp: rewards.xp, coins: rewards.coins, score: rewards.score },
     capped: rewardCapped,
-    user: sessionUser({ ...refreshed, global_rank: globalRank })
+    user: minimalSessionUser(refreshed)
   };
 }
 

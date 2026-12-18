@@ -16,7 +16,14 @@ const env = require('../config/env');
 
 const ACHIEVEMENT_CATEGORIES = new Set(['combat', 'social', 'special']);
 const ACHIEVEMENT_TIERS = new Set(['bronze', 'silver', 'gold']);
-const JOB_TYPES = new Set(['retention_cleanup', 'leaderboard_snapshot', 'notification_campaign', 'system_snapshot']);
+const JOB_TYPES = new Set([
+  'retention_cleanup',
+  'leaderboard_snapshot',
+  'notification_campaign',
+  'system_snapshot',
+  'platform_monitor',
+  'platform_backup'
+]);
 const RECURRENCES = new Set(['once', 'hourly', 'daily', 'weekly', 'monthly']);
 
 let dbStatsCache = null;
@@ -50,16 +57,6 @@ async function securityOverview(req) {
     loginEvents,
     failures24h: failures,
     audit: { ...auditVerification, total: auditCount },
-    current: {
-      role: req.adminAccess?.role,
-      role_label: req.adminAccess?.role_label,
-      is_owner: Boolean(req.adminAccess?.is_owner),
-      permissions: req.adminAccess?.permissions || []
-    },
-    catalog: {
-      roles: require('../config/permissions').ROLES,
-      permissions: require('../config/permissions').PERMISSIONS
-    },
     generatedAt: new Date().toISOString()
   };
 }
@@ -78,8 +75,8 @@ async function listAdminSessions(query = {}) {
   let base = admin
     .from('admin_sessions')
     .select(
-      'id, user_id, ip, user_agent, created_at, last_seen_at, expires_at, two_factor_verified, revoked_at, revoked_by, revoke_reason, ' +
-        'user:users!admin_sessions_user_id_fkey(id, username, email)',
+      'id, user_id, ip, user_agent, created_at, last_seen_at, two_factor_verified, revoked_at, ' +
+        'user:users!admin_sessions_user_id_fkey(username)',
       { count: 'exact' }
     );
   if (state === 'active') base = base.is('revoked_at', null).gt('expires_at', new Date().toISOString());
@@ -89,7 +86,11 @@ async function listAdminSessions(query = {}) {
     .order('created_at', { ascending: false })
     .range(params.from, params.to);
   if (error) throw new ApiError(502, 'DATABASE_ERROR', 'Could not load administrator sessions');
-  return pageResult(data || [], total, params);
+  const rows = (data || []).map((row) => ({
+    ...row,
+    user_agent: row.user_agent ? String(row.user_agent).slice(0, 80) : null
+  }));
+  return pageResult(rows, total, params);
 }
 
 async function revokeAdminSession(actor, req, id) {
@@ -102,7 +103,7 @@ async function listLoginEvents(query = {}) {
   const term = searchTerm(query.q);
   let base = admin
     .from('admin_login_events')
-    .select('id, user_id, email, ip, user_agent, success, reason, risk_level, risk_reasons, created_at', { count: 'exact' });
+    .select('id, user_id, email, ip, success, reason, risk_level, created_at', { count: 'exact' });
   if (query.success === 'true') base = base.eq('success', true);
   if (query.success === 'false') base = base.eq('success', false);
   if (query.risk && ['low', 'medium', 'high'].includes(query.risk)) base = base.eq('risk_level', query.risk);
@@ -118,7 +119,19 @@ async function listLoginEvents(query = {}) {
 
 async function listAudit(query = {}) {
   const data = await audit.list(query);
-  return data;
+  return {
+    ...data,
+    activities: (data.activities || []).map((entry) => ({
+      id: entry.id,
+      admin_username: entry.admin_username,
+      action: entry.action,
+      target_type: entry.target_type,
+      target_id: entry.target_id,
+      details: entry.details,
+      entry_hash: entry.entry_hash,
+      created_at: entry.created_at
+    }))
+  };
 }
 
 async function auditActions() {
@@ -180,28 +193,37 @@ async function systemHealth(req) {
   }
 
   const snapshot = metrics.snapshot();
+  const host = server || {};
+  const apiLatencyMs = Math.round(latencyMs * 10) / 10;
+  metrics.recordSample({
+    cpuPercent: host.cpu,
+    memoryPercent: host.memory?.percent,
+    dbLatencyMs: apiLatencyMs,
+    apiLatencyMs
+  });
   return {
     server: {
       ...(server || {}),
       processUptimeSeconds: Math.floor(process.uptime()),
       environment: env.nodeEnv
     },
+    healthSeries: metrics.series(),
     api: {
       databaseReachable: Boolean(dbLatencyQuery),
-      latencyMs: Math.round(latencyMs * 10) / 10,
-      routes: snapshot.routes,
-      clientReports: snapshot.clientReports.slice(-5),
+      latencyMs: apiLatencyMs,
+      totalRequests: snapshot.totalRequests || 0,
+      totalErrors: snapshot.totalErrors || 0,
+      routes: snapshot.routes.slice(0, 10),
       responseTimeTotalMs: Math.round(Number(process.hrtime.bigint() - started) / 1e6)
     },
     database: dbStats
       ? {
           reachable: true,
           databaseBytes: dbStats.databaseBytes,
-          tables: dbStats.tables || [],
           indexCount: dbStats.indexCount,
           connections: dbStats.connections
         }
-      : { reachable: Boolean(dbLatencyQuery), databaseBytes: null, tables: [], indexCount: null, connections: null },
+      : { reachable: Boolean(dbLatencyQuery), databaseBytes: null, indexCount: null, connections: null },
     realtime: socketInfo,
     errors: { unresolved: unresolvedErrors, recent: recentErrors },
     storage: {
@@ -226,7 +248,7 @@ async function listErrors(query = {}) {
   const term = searchTerm(query.q);
   let base = admin
     .from('error_logs')
-    .select('id, level, message, stack, code, method, route, status, request_id, user_id, ip, context, resolved, resolved_by, resolved_at, created_at', { count: 'exact' });
+    .select('id, level, message, method, route, status, resolved, created_at', { count: 'exact' });
   if (query.resolved === 'true') base = base.eq('resolved', true);
   if (query.resolved === 'false') base = base.eq('resolved', false);
   if (query.level && ['warn', 'error', 'fatal'].includes(query.level)) base = base.eq('level', query.level);
@@ -238,6 +260,20 @@ async function listErrors(query = {}) {
     .range(params.from, params.to);
   if (error) throw new ApiError(502, 'DATABASE_ERROR', 'Could not load error logs');
   return pageResult(data || [], total, params);
+}
+
+async function errorDetail(id) {
+  const errorId = toId(id, 'error');
+  const row = await one(
+    admin
+      .from('error_logs')
+      .select('id, level, message, stack, code, method, route, status, request_id, user_id, ip, context, resolved, resolved_by, resolved_at, created_at')
+      .eq('id', errorId)
+      .maybeSingle(),
+    'Could not load that error'
+  );
+  if (!row) throw ApiError.notFound('ERROR_NOT_FOUND', 'Error log not found');
+  return { error: row };
 }
 
 async function resolveError(actor, req, id, { resolved = true } = {}) {
@@ -270,23 +306,40 @@ async function performanceHistory(query = {}) {
   const rows = await many(
     admin
       .from('system_snapshots')
-      .select('id, label, summary, created_at')
+      .select('summary, created_at')
       .gte('created_at', since)
       .order('created_at', { ascending: true })
       .limit(500),
     'Could not load system history'
   ).catch(() => []);
-  return {
-    days,
-    points: rows.map((row) => ({
-      at: row.created_at,
+  // Charts stay readable and light: at most 60–96 evenly spaced points.
+  const maxPoints = days <= 7 ? 60 : 96;
+  const step = Math.max(1, Math.ceil(rows.length / maxPoints));
+  const sampled = [];
+  for (let index = 0; index < rows.length; index += step) {
+    const row = rows[index];
+    const time = new Date(row.created_at);
+    sampled.push({
+      at: Number.isNaN(time.getTime()) ? row.created_at : time.toISOString(),
       memoryMB: row.summary?.memory?.rssMB ?? null,
       cpuPercent: row.summary?.cpuPercent ?? null,
       onlineUsers: row.summary?.onlineUsers ?? null,
       dbLatencyMs: row.summary?.dbLatencyMs ?? null,
       activeGames: row.summary?.activeGames ?? null
-    }))
-  };
+    });
+  }
+  if (rows.length && rows[rows.length - 1] !== rows[(sampled.length - 1) * step]) {
+    const last = rows[rows.length - 1];
+    sampled[sampled.length - 1] = {
+      at: new Date(last.created_at).toISOString(),
+      memoryMB: last.summary?.memory?.rssMB ?? null,
+      cpuPercent: last.summary?.cpuPercent ?? null,
+      onlineUsers: last.summary?.onlineUsers ?? null,
+      dbLatencyMs: last.summary?.dbLatencyMs ?? null,
+      activeGames: last.summary?.activeGames ?? null
+    };
+  }
+  return { days, points: sampled, sampled: rows.length };
 }
 
 async function listFlags() {
@@ -491,6 +544,14 @@ async function executeJob(job) {
     return { snapshotId: row.id };
   }
 
+  if (type === 'platform_monitor') {
+    return require('./platformOps.service').runMonitorJob();
+  }
+
+  if (type === 'platform_backup') {
+    return require('./platformOps.service').runBackupJob(job);
+  }
+
   throw ApiError.badRequest('INVALID_TYPE', 'Unsupported job type');
 }
 
@@ -655,7 +716,7 @@ async function cleanupOverview() {
           databaseBytes: stats.databaseBytes,
           connections: stats.connections,
           indexCount: stats.indexCount,
-          tables: stats.tables || []
+          tables: (stats.tables || []).slice(0, 10)
         }
       : null
   };
@@ -718,12 +779,14 @@ async function listAchievements() {
     'Could not load achievements'
   );
 
-  const unlocked = await count(
+  // user_achievements stores one row per claimed reward. Unlock progress is
+  // computed per player, so only the stored claim count is reported here.
+  const claimed = await count(
     admin.from('user_achievements').select('user_id', { count: 'exact', head: true })
   ).catch(() => 0);
   return {
     achievements: rows,
-    stats: { total: rows.length, unlocked, claimed: unlocked },
+    stats: { total: rows.length, claimed },
     metricOptions: [
       'wins',
       'losses',
@@ -865,6 +928,7 @@ module.exports = {
   systemHealth,
   performanceHistory,
   listErrors,
+  errorDetail,
   resolveError,
   listFlags,
   saveFlag,

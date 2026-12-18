@@ -72,7 +72,7 @@ const usernameAvailabilitySchema = z.object({ username });
 const updateProfileSchema = z
   .object({
     username: username.optional(),
-    bio: z.string().max(280, 'Bio must be 280 characters or fewer').optional(),
+    bio: z.string().max(160, 'Bio must be 160 characters or fewer').optional(),
     avatar_emoji: z.string().trim().max(8, 'Choose a shorter emoji').optional()
   })
   .refine((value) => Object.keys(value).length > 0, 'No profile fields were supplied');
@@ -119,7 +119,9 @@ const trainingSchema = z.object({
 
 const supportSchema = z.object({
   name: z.string().trim().min(2).max(80),
-  email,
+  // A signed-in player replies on the account email, so the field is only
+  // required for the public contact form.
+  email: email.optional(),
   subject: z.string().trim().max(160).optional(),
   category: z.enum(['general', 'technical', 'payment', 'account', 'fair_play', 'other']).optional(),
   message: z.string().trim().min(5).max(5000)
@@ -176,6 +178,8 @@ const tournamentSchema = z.object({
 
 const clientMetricsSchema = z.object({
   url: z.string().max(300).optional(),
+  referrer: z.string().max(500).optional(),
+  keyword: z.string().max(120).optional(),
   metrics: z.record(z.string().max(64), z.union([z.number(), z.string().max(120), z.boolean(), z.null()])).optional(),
   errors: z.array(z.any()).max(20).optional(),
   failedRequests: z.array(z.any()).max(20).optional()

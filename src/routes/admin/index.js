@@ -19,5 +19,6 @@ router.use(require('./moderation.routes'));
 router.use(require('./content.routes'));
 router.use(require('./security.routes'));
 router.use(require('./system.routes'));
+router.use(require('./platform.routes'));
 
 module.exports = router;

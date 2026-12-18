@@ -87,6 +87,15 @@ const env = {
 
   serveFrontend: parseBool(optional('SERVE_FRONTEND', 'false'), false),
 
+  // Scheduled admin jobs (cleanup, snapshots, campaigns). Turn off for local
+  // runs that point at a shared or production database.
+  runBackgroundJobs: parseBool(optional('RUN_BACKGROUND_JOBS', 'true'), true),
+
+  // How many reverse proxies sit in front of this process. Rate limits and the
+  // login guard key on req.ip, so this must match the real chain (Cloudflare
+  // plus the host proxy is 2) or every visitor looks like the proxy address.
+  trustProxy: Math.min(Math.max(Number(optional('TRUST_PROXY', '1')) || 0, 0), 5),
+
   cookieSecure: parseBool(optional('COOKIE_SECURE', 'true'), true),
   cookieSameSite
 };

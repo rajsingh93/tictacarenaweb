@@ -2,6 +2,7 @@
 
 const topupService = require('../services/topup.service');
 const { invalidateUserCache } = require('../middleware/auth');
+const realtime = require('../socket/realtime');
 
 async function packages(req, res) {
   res.json(await topupService.packages());
@@ -10,6 +11,7 @@ async function packages(req, res) {
 async function createOrder(req, res) {
   const result = await topupService.createOrder(req.user, req.body);
   invalidateUserCache(req.user.id);
+  if (result?.coins !== undefined) realtime.toUser(req.user.id, 'economy:update', { coins: result.coins });
   res.status(201).json(result);
 }
 

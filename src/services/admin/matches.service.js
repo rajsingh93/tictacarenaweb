@@ -18,7 +18,7 @@ async function listMatches(query = {}) {
   if (range.from) base = base.gte('created_at', range.from);
   if (range.to) base = base.lte('created_at', range.to);
 
-  if (term) {
+  if (term && !/['";\\]/.test(term)) {
     const players = await many(
       admin.from('users').select('id').ilike('username', `%${term}%`).limit(25),
       'Could not search players'
@@ -58,7 +58,7 @@ async function matchDetail(id) {
       .catch(() => [])
   ]);
   return {
-    match: { ...matchRow(row), board_state: row.board_state, rewards: { player1: { xp: row.xp_p1, coins: row.coins_p1, score: row.score_p1 }, player2: { xp: row.xp_p2, coins: row.coins_p2, score: row.score_p2 } } },
+    match: { ...matchRow(row, { detail: true }), board_state: row.board_state, rewards: { player1: { xp: row.xp_p1, coins: row.coins_p1, score: row.score_p1 }, player2: { xp: row.xp_p2, coins: row.coins_p2, score: row.score_p2 } } },
     disputes,
     activity
   };
@@ -245,8 +245,22 @@ async function suspiciousMatches(query = {}) {
   return { days, analysed: rows.length, flagged: flagged.slice(0, 100) };
 }
 
-function matchRow(row) {
-  return {
+function matchRow(row, { detail = false } = {}) {
+  const player = (value) => {
+    if (!value) return null;
+    const base = {
+      id: value.id,
+      username: value.username,
+      avatar_emoji: value.avatar_emoji,
+      avatar_url: value.avatar_url
+    };
+    if (detail) {
+      base.level = value.level;
+      base.rank_title = rankTitleForScore(value.score, value.rank_title);
+    }
+    return base;
+  };
+  const base = {
     id: row.id,
     game_key: row.game_key,
     mode: row.mode,
@@ -254,15 +268,14 @@ function matchRow(row) {
     status: row.status || 'settled',
     duration_seconds: row.duration_seconds,
     created_at: row.created_at,
-    voided_at: row.voided_at,
-    void_reason: row.void_reason,
-    player1: row.player1
-      ? { id: row.player1.id, username: row.player1.username, avatar_emoji: row.player1.avatar_emoji, avatar_url: row.player1.avatar_url, level: row.player1.level, rank_title: rankTitleForScore(row.player1.score, row.player1.rank_title) }
-      : null,
-    player2: row.player2
-      ? { id: row.player2.id, username: row.player2.username, avatar_emoji: row.player2.avatar_emoji, avatar_url: row.player2.avatar_url, level: row.player2.level, rank_title: rankTitleForScore(row.player2.score, row.player2.rank_title) }
-      : null
+    player1: player(row.player1),
+    player2: player(row.player2)
   };
+  if (detail) {
+    base.voided_at = row.voided_at;
+    base.void_reason = row.void_reason;
+  }
+  return base;
 }
 
 module.exports = {

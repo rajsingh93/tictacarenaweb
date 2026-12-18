@@ -7,6 +7,7 @@ const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { validate } = require('../middleware/validate');
 const {
   authLimiter,
+  banStatusLimiter,
   verificationStatusLimiter,
   resendVerificationLimiter
 } = require('../middleware/rateLimit');
@@ -40,6 +41,8 @@ router.post(
   asyncHandler(auth.resendVerification)
 );
 router.post('/login', authLimiter, optionalAuth, validate(loginSchema), asyncHandler(auth.login));
+// Banned accounts use this to read their own ban state without regaining access.
+router.get('/ban-status', banStatusLimiter, asyncHandler(auth.banStatus));
 
 // Guest (anonymous) accounts: start, upgrade, verify, resend and status.
 router.post('/guest', authLimiter, optionalAuth, asyncHandler(auth.startGuest));

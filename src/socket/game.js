@@ -11,6 +11,7 @@ const leaderboardService = require('../services/leaderboard.service');
 const statsService = require('../services/stats.service');
 const settingsService = require('../services/settings.service');
 const restrictionService = require('../services/restriction.service');
+const banService = require('../services/ban.service');
 const { createRateLimiter, limited } = require('./rateLimit');
 const { invalidateUserCache } = require('../middleware/auth');
 const { rankTitleForScore, rankDetailsForScore } = require('../utils/rank');
@@ -493,6 +494,33 @@ function removeQueueByUser(userId) {
   for (let index = matchmakingQueue.length - 1; index >= 0; index -= 1) {
     if (matchmakingQueue[index].userId === key) matchmakingQueue.splice(index, 1);
   }
+}
+
+/**
+ * Ends every live game, queue slot and hosted room that belongs to one account.
+ * A banned player forfeits the match so the opponent is never punished, and
+ * the opponent sees a normal game-over result.
+ */
+function terminateUserGames(userId, { reason = 'BANNED' } = {}) {
+  const key = String(userId);
+  removeQueueByUser(key);
+
+  for (const [code, room] of rooms) {
+    if (room.hostUserId === key) {
+      rooms.delete(code);
+      clearRoomInvites(code);
+    }
+  }
+
+  const game = activeGameForUser(key);
+  if (!game) return 0;
+
+  const mark = String(game.players.X.userId) === key ? 'X' : 'O';
+  const result = mark === 'X' ? 'player2' : 'player1';
+  finishGame(game, result, { forfeit: true, reason }).catch((error) => {
+    console.error('[socket] banned-player forfeit failed:', error.message);
+  });
+  return 1;
 }
 
 function pumpMatchmakingQueue() {
@@ -1118,11 +1146,36 @@ function setupGameHandlers(socketServer) {
       }
     });
 
-    socket.on('game:rematch', (data = {}) => {
+    socket.on('game:rematch', async (data = {}) => {
       if (!rematchLimiter()) {
         socket.emit('game:rematchError', {
           gameId: data?.gameId || null,
           error: 'Please wait before requesting another rematch.'
+        });
+        return;
+      }
+
+      const initialMatch = gameForUser(data.gameId, user.id, { allowFinished: true });
+      if (!initialMatch || !initialMatch.game.finished) return;
+      if (initialMatch.game.rematchStarting) {
+        socket.emit('game:rematchQueued', { gameId: initialMatch.game.id, status: 'starting' });
+        return;
+      }
+
+      try {
+        const banStatus = await banService.getStatus(user.id);
+        if (banStatus?.banned) {
+          socket.emit('game:rematchError', {
+            gameId: initialMatch.game.id,
+            error: 'Your account is banned and cannot start a rematch.'
+          });
+          return;
+        }
+        await restrictionService.assertAllowed(user.id, 'matchmaking');
+      } catch (error) {
+        socket.emit('game:rematchError', {
+          gameId: initialMatch.game.id,
+          error: error.message || 'You are restricted from matchmaking.'
         });
         return;
       }
@@ -1167,19 +1220,42 @@ function setupGameHandlers(socketServer) {
         return;
       }
 
+      game.rematchStarting = true;
+      try {
+        const opponentBan = await banService.getStatus(opponent.userId);
+        if (opponentBan?.banned) {
+          game.rematchStarting = false;
+          game.rematchRequests.clear();
+          socket.emit('game:rematchError', {
+            gameId: game.id,
+            error: 'Your opponent is unavailable for a rematch.'
+          });
+          return;
+        }
+        await restrictionService.assertAllowed(opponent.userId, 'matchmaking');
+      } catch (_) {
+        game.rematchStarting = false;
+        game.rematchRequests.clear();
+        socket.emit('game:rematchError', {
+          gameId: game.id,
+          error: 'Your opponent is currently restricted from matchmaking.'
+        });
+        return;
+      }
+
       const oldX = game.players.X;
       const oldO = game.players.O;
       const firstSocket = io.sockets.sockets.get(oldO.socketId) || io.sockets.sockets.get(presence.socketsFor(oldO.userId)[0]);
       const secondSocket = io.sockets.sockets.get(oldX.socketId) || io.sockets.sockets.get(presence.socketsFor(oldX.userId)[0]);
 
       if (!firstSocket || !secondSocket) {
+        game.rematchStarting = false;
         game.rematchRequests.clear();
         const errPayload = { gameId: game.id, error: 'Your opponent disconnected. Start a new match.' };
         socket.emit('game:rematchUnavailable', errPayload);
         return;
       }
 
-      game.rematchStarting = true;
       if (!reservePair(oldO.userId, oldX.userId)) {
         game.rematchStarting = false;
         game.rematchRequests.clear();
@@ -1380,4 +1456,11 @@ function matchmakingSnapshot() {
   }));
 }
 
-module.exports = { setupGameHandlers, activeState, liveGames, cancelLiveGame, matchmakingSnapshot };
+module.exports = {
+  setupGameHandlers,
+  activeState,
+  liveGames,
+  cancelLiveGame,
+  matchmakingSnapshot,
+  terminateUserGames
+};

@@ -9,6 +9,9 @@ const presence = require('./presence');
 const { setupGameHandlers, activeState, liveGames, cancelLiveGame } = require('./game');
 const { setupChatHandlers } = require('./chat');
 const realtime = require('./realtime');
+const banService = require('../services/ban.service');
+
+const BAN_RECHECK_MS = 30_000;
 
 function parseCookies(header = '') {
   return header.split(';').reduce((acc, part) => {
@@ -46,7 +49,13 @@ async function authenticateSocket(socket) {
     user = await loadUserFromToken(token);
   } catch (error) {
     if (error?.status === 401 || error?.status === 403) {
-      throw new Error(error.message || 'Unauthorized');
+      // Keep the API code and ban facts so the handshake can report a ban
+      // instead of a generic "unauthorized" to the client.
+      const denied = new Error(error.message || 'Unauthorized');
+      denied.status = error.status;
+      denied.code = error.code;
+      denied.details = error.details;
+      throw denied;
     }
     throw new Error('Temporary connection error — please try again');
   }
@@ -88,7 +97,11 @@ function createSocketServer(httpServer) {
       }
       next();
     } catch (error) {
-      next(new Error(error.message || 'Unauthorized'));
+      const denied = new Error(error.message || 'Unauthorized');
+      if (error.code === 'ACCOUNT_BANNED') {
+        denied.data = { code: 'ACCOUNT_BANNED', ban: error.details?.ban || null };
+      }
+      next(denied);
     }
   });
 
@@ -96,6 +109,33 @@ function createSocketServer(httpServer) {
   realtime.setIo(io);
 
   io.on('connection', (socket) => {
+    // Re-verify the account on the live channel. The ban event closes sockets,
+    // but a missed event or a network gap must never leave a banned account
+    // able to send game or chat packets.
+    socket.banCheckedAt = Date.now();
+    socket.use(([event], next) => {
+      if (!socket.user?.id) return next();
+      if (Date.now() - socket.banCheckedAt < BAN_RECHECK_MS) return next();
+      socket.banCheckedAt = Date.now();
+      banService
+        .getStatus(socket.user.id)
+        .then((status) => {
+          if (!status?.banned) return next();
+          socket.emit('account:banned', {
+            userId: String(socket.user.id),
+            username: socket.user.username,
+            reason: status.ban?.reason || null,
+            bannedUntil: status.ban?.banned_until || null,
+            permanent: Boolean(status.ban?.permanent),
+            at: new Date().toISOString()
+          });
+          const timer = setTimeout(() => socket.disconnect(true), 200);
+          timer.unref?.();
+          return next(new Error('ACCOUNT_BANNED'));
+        })
+        .catch(() => next());
+    });
+
     presence.attachSocket(socket);
     socket.join(`user:${socket.user.id}`);
     socket.emit('session:ready', {
@@ -112,6 +152,12 @@ function createSocketServer(httpServer) {
     });
     socket.emit('onlineCount', presence.count());
     socket.emit('stats:online', { count: presence.count() });
+
+    socket.on('error', (error) => {
+      if (String(error?.message || '') !== 'ACCOUNT_BANNED') {
+        console.warn('[socket] event rejected:', error?.message || error);
+      }
+    });
 
     socket.on('disconnect', () => {
       presence.detachSocket(socket);

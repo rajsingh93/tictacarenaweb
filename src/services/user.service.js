@@ -7,6 +7,7 @@ const {
   PUBLIC_USER_COLUMNS,
   SEARCH_COLUMNS,
   sessionUser,
+  dashboardUser,
   publicPlayer,
   searchCard,
   equippedItem
@@ -18,7 +19,8 @@ const leaderboardService = require('./leaderboard.service');
 const statsService = require('./stats.service');
 const friendService = require('./friend.service');
 const shopService = require('./shop.service');
-const { cleanText, escapeLike } = require('../utils/sanitize');
+const { cleanText, cleanMultiline, escapeLike, usernameSearchTerm } = require('../utils/sanitize');
+const banService = require('./ban.service');
 
 const SETTINGS_COLUMNS =
   'sound, music, haptics, auto_rematch, profile_visibility, who_can_message, block_invites, push_notifications, match_invites, rewards, friend_activity, language';
@@ -189,7 +191,20 @@ async function membership(userId, targetId) {
 
 const BADGE_CACHE = new Map();
 const BADGE_PROMISES = new Map();
+const BADGE_VERSION = new Map();
 const BADGE_CACHE_TTL = 2000;
+
+function invalidateBadgeCache(userId) {
+  const key = String(userId);
+  BADGE_CACHE.delete(key);
+  BADGE_PROMISES.delete(key);
+  BADGE_VERSION.set(key, (BADGE_VERSION.get(key) || 0) + 1);
+}
+
+function invalidateAllBadgeCache() {
+  const keys = new Set([...BADGE_CACHE.keys(), ...BADGE_PROMISES.keys()]);
+  keys.forEach(invalidateBadgeCache);
+}
 
 /**
  * Dashboard boot fires `/users/me` and `/users/dashboard` together; both need
@@ -201,6 +216,7 @@ async function badgeCounts(userId) {
   const cached = BADGE_CACHE.get(key);
   if (cached && Date.now() - cached.at < BADGE_CACHE_TTL) return cached.value;
   if (BADGE_PROMISES.has(key)) return BADGE_PROMISES.get(key);
+  const version = BADGE_VERSION.get(key) || 0;
   const promise = (async () => {
     try {
       const value = await rpc(
@@ -208,14 +224,16 @@ async function badgeCounts(userId) {
         { p_user_id: userId },
         'Could not load your counters'
       );
-      if (BADGE_CACHE.size >= 1000) {
-        const oldest = BADGE_CACHE.keys().next().value;
-        if (oldest !== undefined) BADGE_CACHE.delete(oldest);
+      if ((BADGE_VERSION.get(key) || 0) === version) {
+        if (BADGE_CACHE.size >= 1000) {
+          const oldest = BADGE_CACHE.keys().next().value;
+          if (oldest !== undefined) BADGE_CACHE.delete(oldest);
+        }
+        BADGE_CACHE.set(key, { at: Date.now(), value });
       }
-      BADGE_CACHE.set(key, { at: Date.now(), value });
       return value;
     } finally {
-      BADGE_PROMISES.delete(key);
+      if (BADGE_PROMISES.get(key) === promise) BADGE_PROMISES.delete(key);
     }
   })();
   BADGE_PROMISES.set(key, promise);
@@ -270,7 +288,7 @@ async function dashboard(user) {
   ]);
 
   return {
-    user: meData.user,
+    user: dashboardUser(meData.user),
     equipped: meData.equipped,
     // The dashboard carousel renders the copy only, not banner ids or theming.
     banners: (bannersData.banners || []).map(({ tag, title, sub }) => ({ tag, title, sub })),
@@ -301,7 +319,52 @@ async function assertProfileVisible(viewer, targetId) {
   return relation;
 }
 
-async function profileFromRow(viewer, target, { includeAchievements = false } = {}) {
+/**
+ * A banned account keeps a public page, but it is an account-status page, not
+ * an interactive profile. Only the public ban facts and the identity needed to
+ * recognise the account are returned; no equipment, achievements, friend state
+ * or actions can be reached from it.
+ */
+function bannedProfileView(target) {
+  const ban = banService.banInfo(target);
+  if (!ban) return null;
+  // A public profile never exposes moderation notes or the exact internal
+  // timeline. Keep only the fact and type of suspension needed by the page.
+  const publicBan = {
+    reason: 'This account is suspended.',
+    banned_until: ban.permanent ? null : ban.banned_until,
+    banned_at: null,
+    permanent: ban.permanent
+  };
+  return {
+    banned: true,
+    user: {
+      id: target.id,
+      username: target.username,
+      avatar_url: target.avatar_url,
+      avatar_emoji: target.avatar_emoji,
+      level: target.level,
+      created_at: target.created_at,
+      is_banned: true,
+      is_online: false
+    },
+    ban: publicBan,
+    equipped: [],
+    friendship_status: 'banned',
+    is_self: false,
+    restrictions: {
+      friend_request: false,
+      private_chat: false,
+      challenge: false,
+      view_achievements: false
+    }
+  };
+}
+
+async function profileFromRow(viewer, target, { includeAchievements = false, achievementsLimit = 0 } = {}) {
+  const banned = bannedProfileView(await banService.clearExpiredBan(target));
+  if (banned) return banned;
+
   const relation = await assertProfileVisible(viewer, target.id);
   const isSelf = relation === 'self';
   const [equipped, achievementsData, globalRank] = await Promise.all([
@@ -327,17 +390,18 @@ async function profileFromRow(viewer, target, { includeAchievements = false } = 
   };
 
   if (achievementsData) {
+    const allItems = achievementsData.achievements || [];
     payload.achievements = {
-      items: achievementsData.achievements || [],
+      items: achievementsLimit > 0 ? allItems.slice(0, achievementsLimit) : allItems,
       unlocked: Number(achievementsData.unlocked) || 0,
-      total: (achievementsData.achievements || []).length
+      total: allItems.length
     };
   }
 
   return payload;
 }
 
-async function profile(viewer, targetId, { includeAchievements = false } = {}) {
+async function profile(viewer, targetId, { includeAchievements = false, achievementsLimit = 0 } = {}) {
   const id = Number(targetId);
   if (!Number.isInteger(id) || id <= 0) throw ApiError.badRequest('INVALID_USER', 'Invalid player id');
 
@@ -347,10 +411,10 @@ async function profile(viewer, targetId, { includeAchievements = false } = {}) {
   );
   if (!target) throw ApiError.notFound('USER_NOT_FOUND', 'Player not found');
 
-  return profileFromRow(viewer, target, { includeAchievements });
+  return profileFromRow(viewer, target, { includeAchievements, achievementsLimit });
 }
 
-async function profileByUsername(viewer, username, { includeAchievements = false } = {}) {
+async function profileByUsername(viewer, username, { includeAchievements = false, achievementsLimit = 0 } = {}) {
   const clean = cleanText(username, 30).trim();
   if (!clean) throw ApiError.badRequest('INVALID_USERNAME', 'Invalid username');
   const escaped = escapeLike(clean);
@@ -361,7 +425,7 @@ async function profileByUsername(viewer, username, { includeAchievements = false
   );
   if (!target) throw ApiError.notFound('USER_NOT_FOUND', 'Player not found');
 
-  return profileFromRow(viewer, target, { includeAchievements });
+  return profileFromRow(viewer, target, { includeAchievements, achievementsLimit });
 }
 
 async function publicAchievements(viewer, targetId) {
@@ -371,10 +435,11 @@ async function publicAchievements(viewer, targetId) {
   // The profile response is not needed here; check existence and visibility
   // instead of rebuilding the whole profile (and its equipment query).
   const target = await one(
-    admin.from('users').select('id').eq('id', id).maybeSingle(),
+    admin.from('users').select('id, is_banned, ban_reason, banned_until, last_admin_action_at').eq('id', id).maybeSingle(),
     'Could not load this profile'
   );
   if (!target) throw ApiError.notFound('USER_NOT_FOUND', 'Player not found');
+  if (banService.banInfo(target)) return { achievements: [], unlocked: 0, total: 0, banned: true };
   await assertProfileVisible(viewer, id);
 
   return achievementService.list({ id }, { publicView: true });
@@ -453,7 +518,7 @@ async function updateMe(user, input) {
     patch.username = username;
   }
 
-  if (input.bio !== undefined) patch.bio = cleanText(input.bio, 280);
+  if (input.bio !== undefined) patch.bio = cleanMultiline(input.bio, 160);
   if (input.avatar_emoji !== undefined) {
     const emoji = cleanText(input.avatar_emoji, 8);
     if (!emoji) throw ApiError.badRequest('INVALID_AVATAR', 'Choose an avatar emoji');
@@ -492,7 +557,7 @@ async function updateMe(user, input) {
 }
 
 async function search(user, query) {
-  const needle = cleanText(query, 40).replace(/[(),%*_]/g, '').trim();
+  const needle = usernameSearchTerm(query, 40);
   if (needle.length < 2) {
     throw ApiError.badRequest('SEARCH_TOO_SHORT', 'Search for at least 2 characters');
   }
@@ -503,6 +568,7 @@ async function search(user, query) {
       .ilike('username', `%${needle}%`)
       .neq('id', user.id)
       .eq('is_bot', false)
+      .eq('is_banned', false)
       .order('username', { ascending: true })
       .limit(20),
     'Search failed'
@@ -584,6 +650,8 @@ module.exports = {
   setAvatar,
   equippedFor,
   invalidateEquippedCache,
+  invalidateBadgeCache,
+  invalidateAllBadgeCache,
   membership,
   getSettings,
   updateSettings,

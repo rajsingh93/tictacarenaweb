@@ -38,6 +38,14 @@ function signSession(user) {
   );
 }
 
+/**
+ * A support-only credential. It can reach the support endpoints and nothing
+ * else, so a banned player can contact the team without a normal session.
+ */
+function signSupportToken(user) {
+  return sign({ sub: String(user.id), purpose: 'support' }, '2h');
+}
+
 function signSignupToken({ authUserId, email, username, returnTo }) {
   const payload = { authUserId, email, username, purpose: 'signup' };
   if (returnTo) payload.returnTo = returnTo;
@@ -50,4 +58,4 @@ function verifySignupToken(token) {
   return payload;
 }
 
-module.exports = { sign, verify, decode, signSession, signSignupToken, verifySignupToken };
+module.exports = { sign, verify, decode, signSession, signSupportToken, signSignupToken, verifySignupToken };

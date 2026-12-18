@@ -445,6 +445,8 @@ const TICKET_COLUMNS =
 function ticketRow(row) {
   return {
     ...row,
+    // The list shows a short preview; the detail endpoint returns the full body.
+    message: row.message ? String(row.message).slice(0, 160) : row.message,
     player: row.player || null,
     assignee: row.assignee || null
   };
@@ -1024,7 +1026,12 @@ async function publicPage(slug) {
     try {
       const escapedSlug = cleanSlug.replace(/[\\%_]/g, '\\$&');
       const row = await one(
-        admin.from('cms_pages').select('*').ilike('slug', escapedSlug).eq('status', 'published').maybeSingle(),
+        admin
+          .from('cms_pages')
+          .select('id, slug, title, excerpt, content, status, seo_title, seo_description, og_image, canonical_url, no_index, published_at, created_at, updated_at')
+          .ilike('slug', escapedSlug)
+          .eq('status', 'published')
+          .maybeSingle(),
         'Could not load the page'
       );
       if (!row) throw ApiError.notFound('PAGE_NOT_FOUND', 'Page not found');

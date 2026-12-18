@@ -19,6 +19,8 @@ function trustedHost(origin) {
   try {
     const url = new URL(origin);
     if (url.protocol !== 'https:' && url.protocol !== 'http:') return false;
+    // Production browser origins must use HTTPS. Local development keeps HTTP.
+    if (env.isProduction && url.protocol !== 'https:') return false;
     const host = url.hostname.toLowerCase();
     if (TRUSTED_HOSTS.has(host)) return true;
     if (!LOOPBACK_HOSTS.has(host)) return false;

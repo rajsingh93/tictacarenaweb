@@ -3,7 +3,7 @@
 const { admin, one } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
 const { GAME_REWARDS, RANK_TIERS } = require('../config/constants');
-const { rankTitleForScore, normalizeRankTiers, setRankTiers } = require('../utils/rank');
+const { normalizeRankTiers, setRankTiers } = require('../utils/rank');
 const audit = require('./audit.service');
 
 const TTL_MS = 15_000;
@@ -308,11 +308,6 @@ async function rewards(mode, outcome) {
   };
 }
 
-async function rankTitle(score) {
-  const config = await game();
-  return rankTitleForScore(score, config?.ranks?.[0]?.title || 'Bronze');
-}
-
 async function seo() {
   return get('seo', DEFAULTS.seo);
 }
@@ -350,13 +345,11 @@ module.exports = {
   sanitize,
   game,
   rewards,
-  rankTitle,
   seo,
   branding,
   retention,
   moderation,
   version,
   maintenance,
-  chat,
-  sanitizers: SANITIZERS
+  chat
 };

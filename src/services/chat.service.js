@@ -7,10 +7,10 @@ const friendService = require('./friend.service');
 const userService = require('./user.service');
 const settingsService = require('./settings.service');
 const restrictionService = require('./restriction.service');
-const { CHAT_FRIEND_COLUMNS, chatFriend, chatListEntry } = require('../utils/mappers');
-const { rankTitleForScore } = require('../utils/rank');
+const { CHAT_FRIEND_COLUMNS, chatFriend, chatListEntry, compactRank } = require('../utils/mappers');
 
-const HISTORY_LIMIT = 50;
+// A personal chat shows the last 20 messages first. Older pages load on demand.
+const HISTORY_LIMIT = 20;
 const WORLD_HISTORY_LIMIT = 50;
 const LINK_RE = /\b(?:https?:\/\/|www\.)\S+/i;
 const EDIT_WINDOW_MS = 15 * 60 * 1000;
@@ -95,25 +95,36 @@ async function canMessage(sender, receiverId) {
     throw ApiError.badRequest('CANNOT_MESSAGE_SELF', 'You cannot message yourself');
   }
   const receiver = await one(
-    admin.from('users').select('id, username, is_bot').eq('id', receiverId).maybeSingle(),
+    admin
+      .from('users')
+      .select('id, username, is_bot, is_banned, banned_until')
+      .eq('id', receiverId)
+      .maybeSingle(),
     'Could not find that player'
   );
   if (!receiver) throw ApiError.notFound('USER_NOT_FOUND', 'Player not found');
   if (receiver.is_bot) throw ApiError.badRequest('CANNOT_MESSAGE_BOT', 'You cannot message the training bot');
-
-  const blocked = await friendService.isBlocked(receiverId, sender.id);
-  if (blocked) throw ApiError.forbidden('BLOCKED', 'You cannot message this player');
-  if (await friendService.isBlocked(sender.id, receiverId)) {
-    throw ApiError.forbidden('BLOCKED', 'Unblock this player before sending a message');
+  // A banned account is not a reachable chat peer.
+  if (receiver.is_banned && (!receiver.banned_until || new Date(receiver.banned_until).getTime() > Date.now())) {
+    throw ApiError.forbidden('RECIPIENT_BANNED', 'This account is not available.');
   }
 
-  const settings = await userService.getSettings(receiverId);
+  const [rel, settings] = await Promise.all([
+    friendService.relationship(sender.id, receiverId),
+    userService.getSettings(receiverId)
+  ]);
+  if (rel?.status === 'blocked') {
+    if (String(rel.user_id) === String(sender.id)) {
+      throw ApiError.forbidden('BLOCKED', 'Unblock this player before sending a message');
+    }
+    throw ApiError.forbidden('BLOCKED', 'You cannot message this player');
+  }
+
   if (settings.who_can_message === 'No One' && String(receiver.id) !== String(sender.id)) {
     throw ApiError.forbidden('MESSAGES_DISABLED', 'This player does not accept messages');
   }
-  if (settings.who_can_message === 'Friends Only') {
-    const friends = await friendService.areFriends(sender.id, receiverId);
-    if (!friends) throw ApiError.forbidden('FRIENDS_ONLY', 'You can only message friends');
+  if (settings.who_can_message === 'Friends Only' && rel?.status !== 'accepted') {
+    throw ApiError.forbidden('FRIENDS_ONLY', 'You can only message friends');
   }
   return receiver;
 }
@@ -340,6 +351,8 @@ async function saveMessage(sender, receiverId, rawMessage, { replyToId = null, i
     'Could not send the message'
   );
 
+  userService.invalidateBadgeCache(receiver.id);
+
   // A new message reopens a conversation the recipient deleted for themselves,
   // but it must not silently change their archive/pin choices.
   const view = messageView(row);
@@ -406,6 +419,7 @@ async function markRead(user, friendId, upToId = null) {
         .select('id, sender_id'),
       'Could not mark messages as read'
     );
+    if (legacyRows.length) userService.invalidateBadgeCache(user.id);
     return { rows: legacyRows.map((row) => ({ ...row, read_at: now })), readAt: now };
   }
   let query = admin
@@ -423,6 +437,7 @@ async function markRead(user, friendId, upToId = null) {
     query.select('id, sender_id, read_at'),
     'Could not mark messages as read'
   );
+  if (rows.length) userService.invalidateBadgeCache(user.id);
   return { rows, readAt: now };
 }
 
@@ -640,17 +655,6 @@ async function removeReaction(user, rawId) {
   return { message_id: row.id, user_id: user.id, peerId: String(row.sender_id) === String(user.id) ? row.receiver_id : row.sender_id };
 }
 
-async function reactionsFor(messageIds) {
-  if (!messageIds.length) return [];
-  return many(
-    admin
-      .from('chat_message_reactions')
-      .select('message_id, user_id, emoji')
-      .in('message_id', messageIds),
-    'Could not load reactions'
-  ).catch(() => []);
-}
-
 async function searchMessages(user, friendId, query) {
   const id = Number(friendId);
   if (!Number.isInteger(id) || id <= 0) throw ApiError.badRequest('INVALID_USER', 'Invalid player');
@@ -731,7 +735,7 @@ function worldRow(row) {
       avatar_emoji: player.avatar_emoji,
       level: player.level,
       score: Number(player.score) || 0,
-      rank_title: rankTitleForScore(player.score, player.rank_title)
+      rank: compactRank(player.score, player.rank_title)
     }
   };
 }
@@ -781,28 +785,6 @@ function parseMessageId(rawId) {
     throw ApiError.badRequest('INVALID_MESSAGE', 'Invalid message');
   }
   return id;
-}
-
-/** Backwards-compatible helper used by the existing REST delete route. */
-async function deleteMessageLegacy(user, rawMessageId) {
-  const result = await deleteMessage(user, rawMessageId, 'everyone');
-  const latest = await one(
-    admin
-      .from('chat_messages')
-      .select(MESSAGE_COLUMNS)
-      .or(
-        `and(sender_id.eq.${result.sender_id},receiver_id.eq.${result.receiver_id}),and(sender_id.eq.${result.receiver_id},receiver_id.eq.${result.sender_id})`
-      )
-      .order('id', { ascending: false })
-      .limit(1)
-      .maybeSingle(),
-    'Could not update the conversation preview'
-  );
-  return {
-    ...result,
-    wasUnread: false,
-    latestMessage: latest ? messageView(latest) : null
-  };
 }
 
 /** Delete one of the caller's world chat messages. */
@@ -870,7 +852,6 @@ module.exports = {
   markRead,
   editMessage,
   deleteMessage,
-  deleteMessageLegacy,
   clearConversation,
   deleteConversation,
   archiveConversation,
@@ -878,7 +859,6 @@ module.exports = {
   muteConversation,
   addReaction,
   removeReaction,
-  reactionsFor,
   searchMessages,
   searchUsers,
   forwardMessage,

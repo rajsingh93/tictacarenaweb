@@ -24,14 +24,25 @@ function wantsAchievements(req) {
     .includes('achievements');
 }
 
+function achievementsLimit(req) {
+  const raw = Number(req.query.achievementsLimit);
+  return Number.isInteger(raw) && raw > 0 ? Math.min(raw, 100) : 0;
+}
+
 async function profile(req, res) {
-  res.json(await userService.profile(req.user, req.params.id, { includeAchievements: wantsAchievements(req) }));
+  res.json(
+    await userService.profile(req.user, req.params.id, {
+      includeAchievements: wantsAchievements(req),
+      achievementsLimit: achievementsLimit(req)
+    })
+  );
 }
 
 async function profileByUsername(req, res) {
   res.json(
     await userService.profileByUsername(req.user, req.params.username, {
-      includeAchievements: wantsAchievements(req)
+      includeAchievements: wantsAchievements(req),
+      achievementsLimit: achievementsLimit(req)
     })
   );
 }

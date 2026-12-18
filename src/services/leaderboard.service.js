@@ -2,8 +2,15 @@
 
 const { admin, many, rpc } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
-const { ladderEntry, ladderSelf } = require('../utils/mappers');
-const { rankTitleForScore, rankDetailsForScore } = require('../utils/rank');
+const { ladderEntry, ladderSelf, compactRank } = require('../utils/mappers');
+const banService = require('./ban.service');
+
+/** Banned accounts never sit on a public ladder as normal active players. */
+async function withoutBanned(players) {
+  const banned = await banService.bannedIds().catch(() => new Set());
+  if (!banned.size) return players;
+  return players.filter((player) => !banned.has(String(player.id)));
+}
 
 const TYPES = ['global', 'weekly', 'monthly', 'friends'];
 const MAX_PLAYERS = 50;
@@ -39,20 +46,16 @@ async function applyRatingRanks(players, selected) {
     return normalized;
   }
 
-  const missingIds = normalized
-    .filter((p) => p.rating === undefined || p.rating === null)
-    .map((p) => p.id);
+  const ids = normalized.map((p) => p.id);
 
   let rows = [];
-  if (missingIds.length) {
-    try {
-      rows = await many(
-        admin.from('users').select('id, score, rank_title').in('id', missingIds),
-        'Could not load player ratings'
-      );
-    } catch {
-      rows = [];
-    }
+  try {
+    rows = await many(
+      admin.from('users').select('id, score, rank_title').in('id', ids),
+      'Could not load player ratings'
+    );
+  } catch {
+    rows = [];
   }
 
   const byId = new Map(rows.map((row) => [String(row.id), row]));
@@ -62,9 +65,7 @@ async function applyRatingRanks(players, selected) {
     const ratingScore = Number(row.score) || 0;
     return {
       ...player,
-      rating: ratingScore,
-      rank_title: rankTitleForScore(ratingScore, player.rank_title),
-      rank: rankDetailsForScore(ratingScore, player.rank_title)
+      rank: compactRank(ratingScore, row.rank_title)
     };
   });
 }
@@ -84,9 +85,11 @@ async function fetchCachedLadder(selected) {
         'Could not load the leaderboard'
       );
       if (!data) throw ApiError.internal('Leaderboard is unavailable');
-      const players = await applyRatingRanks(
-        (data.players || []).slice(0, MAX_PLAYERS).map(ladderEntry),
-        selected
+      const players = await withoutBanned(
+        await applyRatingRanks(
+          (data.players || []).slice(0, MAX_PLAYERS).map(ladderEntry),
+          selected
+        )
       );
       LADDER_CACHE.set(selected, { players, at: Date.now() });
       return players;
@@ -170,9 +173,11 @@ async function get(user, type) {
     'Could not load the leaderboard'
   );
   if (!data) throw ApiError.internal('Leaderboard is unavailable');
-  const players = await applyRatingRanks(
-    (data.players || []).slice(0, MAX_PLAYERS).map(ladderEntry),
-    selected
+  const players = await withoutBanned(
+    await applyRatingRanks(
+      (data.players || []).slice(0, MAX_PLAYERS).map(ladderEntry),
+      selected
+    )
   );
   if (selected !== 'friends') {
     LADDER_CACHE.set(selected, { players, at: Date.now() });
@@ -181,11 +186,15 @@ async function get(user, type) {
   if (selected === 'global' && user?.id) {
     POS_CACHE.set(String(user.id), { rank: myRank ? Number(myRank) : null, at: Date.now() });
   }
+  const myEntry =
+    user && (selected === 'weekly' || selected === 'monthly')
+      ? players.find((player) => String(player.id) === String(user.id))
+      : null;
   return {
     type: selected,
     players,
     myRank,
-    myUser: user ? ladderSelf(data.myUser) : null
+    myUser: user ? ladderSelf(myEntry ? { ...data.myUser, period_score: myEntry.score } : data.myUser) : null
   };
 }
 

@@ -36,15 +36,19 @@ server.listen(env.port, HOST, () => {
   startEventLoopMonitor();
   settingsService.game().catch(() => {});
 
-  jobTimer = setInterval(() => {
-    adminSystem.runDueJobs().catch((error) => {
-      console.warn('[jobs]', error.message);
-    });
-  }, 60_000);
-  jobTimer.unref?.();
-  setTimeout(() => {
-    adminSystem.runDueJobs().catch(() => {});
-  }, 8_000).unref?.();
+  if (env.runBackgroundJobs) {
+    jobTimer = setInterval(() => {
+      adminSystem.runDueJobs().catch((error) => {
+        console.warn('[jobs]', error.message);
+      });
+    }, 60_000);
+    jobTimer.unref?.();
+    setTimeout(() => {
+      adminSystem.runDueJobs().catch(() => {});
+    }, 8_000).unref?.();
+  } else {
+    console.log('Background jobs: disabled (RUN_BACKGROUND_JOBS=false)');
+  }
   console.log(`TicTacArena running at ${env.siteUrl} (port ${env.port})`);
   console.log(`Listening on ${HOST}:${env.port}`);
   if (!env.isProduction && HOST === '0.0.0.0') {

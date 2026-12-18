@@ -2,17 +2,29 @@
 
 const { admin, one, many, count, rpc } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
-const { SESSION_USER_COLUMNS, sessionUser, notificationView } = require('../utils/mappers');
-const { cleanText, cleanMultiline, escapeLike } = require('../utils/sanitize');
+const { notificationView } = require('../utils/mappers');
+const { cleanText, cleanMultiline, escapeLike, usernameSearchTerm } = require('../utils/sanitize');
 const realtime = require('../socket/realtime');
+const friendService = require('./friend.service');
+const restrictionService = require('./restriction.service');
 
 const NOTIF_COLUMNS = 'id, type, title, description, reward_coins, reward_claimed, is_read, action_data, created_at';
 
 const toRow = notificationView;
 
+// Lazy require avoids a load-time cycle: user.service -> friend.service -> notification.service.
+function invalidateBadge(userId) {
+  require('./user.service').invalidateBadgeCache(userId);
+}
+
+function invalidateAllBadges() {
+  require('./user.service').invalidateAllBadgeCache();
+}
+
 function categoryFilter(query, category) {
   if (category === 'mail') return query.in('type', ['reward', 'system']);
   if (category === 'game') return query.in('type', ['friend', 'match']);
+  if (['friend', 'match', 'reward', 'system'].includes(category)) return query.eq('type', category);
   return query;
 }
 
@@ -78,16 +90,17 @@ async function sendUserMail(sender, { recipient, subject, message } = {}) {
   if (!cleanSubject) throw ApiError.badRequest('SUBJECT_REQUIRED', 'Enter a subject');
   if (!cleanMessage) throw ApiError.badRequest('MESSAGE_REQUIRED', 'Write a message');
 
+  await restrictionService.assertAllowed(sender.id, 'chat');
   let target = null;
   if (/^\d+$/.test(term)) {
     target = await one(
-      admin.from('users').select('id, username, is_banned').eq('is_bot', false).eq('id', Number(term)).maybeSingle(),
+      admin.from('users').select('id, username, is_banned, banned_until').eq('is_bot', false).eq('id', Number(term)).maybeSingle(),
       'Could not find that player'
     );
   } else {
 
     const rows = await many(
-      admin.from('users').select('id, username, is_banned').eq('is_bot', false).ilike('username', escapeLike(term)).limit(20),
+      admin.from('users').select('id, username, is_banned, banned_until').eq('is_bot', false).ilike('username', escapeLike(usernameSearchTerm(term, 40))).limit(20),
       'Could not find that player'
     );
     target = rows.find(
@@ -96,7 +109,12 @@ async function sendUserMail(sender, { recipient, subject, message } = {}) {
   }
   if (!target) throw ApiError.notFound('RECIPIENT_NOT_FOUND', 'No player matches that username or ID');
   if (String(target.id) === String(sender.id)) throw ApiError.badRequest('SELF_MAIL', 'You cannot send mail to yourself');
-  if (target.is_banned) throw ApiError.forbidden('RECIPIENT_UNAVAILABLE', 'This player cannot receive mail');
+  if (target.is_banned && (!target.banned_until || new Date(target.banned_until).getTime() > Date.now())) {
+    throw ApiError.forbidden('RECIPIENT_UNAVAILABLE', 'This player cannot receive mail');
+  }
+  if (await friendService.isBlocked(sender.id, target.id)) {
+    throw ApiError.forbidden('BLOCKED', 'You cannot send mail to this player');
+  }
 
   const settings = await one(
     admin.from('user_settings').select('who_can_message').eq('user_id', target.id).maybeSingle(),
@@ -150,6 +168,7 @@ async function create({ userId, type = 'system', title, description, actionData 
     .select(NOTIF_COLUMNS)
     .single();
   if (error) return null;
+  invalidateBadge(userId);
   const view = toRow(data);
   realtime.toUser(userId, 'notification:new', {
     notification: view,
@@ -173,6 +192,7 @@ async function createMany(userIds, payload) {
     admin.from('notifications').insert(rows).select('id'),
     'Could not deliver notifications'
   );
+  unique.forEach(invalidateBadge);
   realtime.toUsers(unique, 'notifications:refresh', {});
   return inserted.length;
 }
@@ -190,7 +210,10 @@ async function broadcast({ title, description, type = 'system', rewardCoins = 0,
     'Could not deliver the announcement'
   );
   const delivered = Number(sent) || 0;
-  if (delivered > 0) realtime.broadcast('notifications:refresh', { broadcast: true });
+  if (delivered > 0) {
+    invalidateAllBadges();
+    realtime.broadcast('notifications:refresh', { broadcast: true });
+  }
   return delivered;
 }
 
@@ -208,6 +231,7 @@ async function markRead(userId, id) {
     'Could not mark the notification as read'
   );
   if (row) {
+    invalidateBadge(userId);
     const view = toRow(row);
     realtime.toUser(userId, 'notification:updated', { id: Number(id), notification: view });
     return { message: 'Marked as read', notification: view };
@@ -231,7 +255,10 @@ async function markAllRead(userId, category) {
   if (category === 'mail') query = query.in('type', ['reward', 'system']);
   if (category === 'game') query = query.in('type', ['friend', 'match']);
   const rows = await many(query.select('id'), 'Could not mark notifications as read');
-  if (rows.length) realtime.toUser(userId, 'notifications:refresh', { all: true });
+  if (rows.length) {
+    invalidateBadge(userId);
+    realtime.toUser(userId, 'notifications:refresh', { all: true });
+  }
   return { message: 'All notifications marked as read', updated: rows.length };
 }
 
@@ -261,6 +288,7 @@ async function remove(userId, id) {
     'Could not delete the notification'
   );
   if (!row) throw ApiError.notFound('NOTIFICATION_NOT_FOUND', 'Notification not found');
+  invalidateBadge(userId);
   realtime.toUser(userId, 'notification:removed', { id: Number(id) });
   return { message: 'Notification deleted' };
 }
@@ -280,19 +308,14 @@ async function claim(userId, id) {
     'Could not claim the reward'
   );
 
-  const refreshed = await one(
-    admin.from('users').select(SESSION_USER_COLUMNS).eq('id', userId).single(),
-    'Could not refresh your account'
-  );
-
-  const user = sessionUser(refreshed);
+  const coins = Number(result?.coins);
+  invalidateBadge(userId);
   realtime.toUser(userId, 'notification:updated', { id: Number(id), reward_claimed: true });
-  realtime.toUser(userId, 'user:update', { user });
+  if (Number.isFinite(coins)) realtime.toUser(userId, 'economy:update', { coins });
   return {
     message: 'Reward claimed',
-    coins: result?.coins ?? refreshed.coins,
-    amount: result?.amount ?? row.reward_coins,
-    user
+    ...(Number.isFinite(coins) ? { coins } : {}),
+    amount: result?.amount ?? row.reward_coins
   };
 }
 

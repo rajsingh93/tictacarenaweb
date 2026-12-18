@@ -50,6 +50,170 @@ const HTML_ROUTES = (function buildHtmlRoutes(baseDir) {
   return routes;
 })(FRONTEND_DIR);
 
+const PRECOMPRESSED_EXTS = new Set(['.html', '.htm', '.css', '.js', '.mjs', '.json', '.svg', '.txt', '.xml', '.webmanifest']);
+
+function walkFiles(dir) {
+  const out = [];
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (_) {
+    return out;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkFiles(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+// Map original asset paths to their build-time Brotli/Gzip sidecars once at
+// boot, so protocol negotiation never touches the filesystem.
+const PRECOMPRESSED_ASSETS = (function buildPrecompressedMap(baseDir) {
+  const map = new Map();
+  if (!env.serveFrontend) return map;
+  for (const file of walkFiles(baseDir)) {
+    if (file.endsWith('.br') || file.endsWith('.gz')) continue;
+    if (!PRECOMPRESSED_EXTS.has(path.extname(file).toLowerCase())) continue;
+    const brPath = fs.existsSync(`${file}.br`) ? `${file}.br` : null;
+    const gzPath = fs.existsSync(`${file}.gz`) ? `${file}.gz` : null;
+    if (!brPath && !gzPath) continue;
+    const stat = fs.statSync(file);
+    map.set(path.resolve(file), {
+      br: brPath,
+      gz: gzPath,
+      brSize: brPath ? fs.statSync(brPath).size : 0,
+      gzSize: gzPath ? fs.statSync(gzPath).size : 0,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs
+    });
+  }
+  return map;
+})(FRONTEND_DIR);
+
+function encodingQuality(header, coding) {
+  const value = String(header || '');
+  if (!value) return 0;
+  let explicit = null;
+  let wildcard = null;
+  for (const part of value.split(',')) {
+    const pieces = part.trim().split(';');
+    const name = pieces.shift()?.trim().toLowerCase();
+    if (!name) continue;
+    let q = 1;
+    for (const param of pieces) {
+      const m = /^q=([0-9.]+)$/i.exec(param.trim());
+      if (m) q = Number(m[1]);
+    }
+    if (!Number.isFinite(q)) q = 0;
+    if (name === coding) explicit = q;
+    else if (name === '*') wildcard = q;
+  }
+  if (explicit !== null) return explicit;
+  return wildcard !== null ? wildcard : 0;
+}
+
+function staticCacheControl(filePath) {
+  const base = path.basename(filePath).toLowerCase();
+  if (/\.html?$/i.test(filePath)) return 'no-cache';
+  if (base === 'env.js') return 'no-cache';
+  if (env.isProduction && /\.[a-f0-9]{8,12}\.(?:js|mjs|css)$/i.test(base)) return 'public, max-age=31536000, immutable';
+  if (/\.(?:png|jpe?g|gif|webp|svg|ico|woff2?|ttf|otf)$/i.test(filePath)) {
+    if (env.isProduction && /\.[a-f0-9]{8,12}\.(?:png|jpe?g|gif|webp|svg|ico|woff2?|ttf|otf)$/i.test(base)) {
+      return 'public, max-age=31536000, immutable';
+    }
+    return env.isProduction ? 'public, max-age=604800' : 'no-cache';
+  }
+  return 'no-cache';
+}
+
+function resolvePrecompressedAsset(requestPath) {
+  const ext = path.extname(requestPath).toLowerCase();
+  if (ext && ext !== '.html') {
+    if (!PRECOMPRESSED_EXTS.has(ext)) return null;
+    let decoded;
+    try {
+      decoded = decodeURIComponent(requestPath);
+    } catch (_) {
+      return null;
+    }
+    const abs = path.resolve(FRONTEND_DIR, decoded.replace(/^\/+/, ''));
+    if (!abs.startsWith(FRONTEND_DIR + path.sep)) return null;
+    return PRECOMPRESSED_ASSETS.has(abs) ? abs : null;
+  }
+  return resolveHtmlFile(requestPath);
+}
+
+function servePrecompressed(req, res, next) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  if (req.headers.range) return next();
+  if (!PRECOMPRESSED_ASSETS.size) return next();
+  const file = resolvePrecompressedAsset(req.path);
+  if (!file) return next();
+  const entry = PRECOMPRESSED_ASSETS.get(path.resolve(file));
+  if (!entry) return next();
+
+  const accept = req.headers['accept-encoding'];
+  const brQ = encodingQuality(accept, 'br');
+  const gzQ = encodingQuality(accept, 'gzip');
+  let encoding = null;
+  let target = null;
+  let targetSize = 0;
+  if (brQ > 0 && entry.br) {
+    encoding = 'br';
+    target = entry.br;
+    targetSize = entry.brSize;
+  } else if (gzQ > 0 && entry.gz) {
+    encoding = 'gzip';
+    target = entry.gz;
+    targetSize = entry.gzSize;
+  }
+  if (!target) {
+    res.vary('Accept-Encoding');
+    return next();
+  }
+
+  // The build writes new sidecar bytes under the same hashed file name, so the
+  // sizes cached at boot can go stale. Read the real size from disk, or the
+  // browser gets a short Content-Length and cuts the file off.
+  try {
+    const live = fs.statSync(target);
+    targetSize = live.size;
+    if (encoding === 'br') entry.brSize = targetSize;
+    else entry.gzSize = targetSize;
+    // The ETag follows the source file so a rebuilt asset never answers 304
+    // with the copy a browser cached before the rebuild.
+    const plain = fs.statSync(file);
+    entry.mtimeMs = plain.mtimeMs;
+    entry.size = plain.size;
+  } catch (_) {
+    return next();
+  }
+
+  res.setHeader('Content-Encoding', encoding);
+  res.type(file);
+  res.setHeader('Content-Length', targetSize);
+  res.setHeader('Cache-Control', staticCacheControl(file));
+  res.vary('Accept-Encoding');
+  const etag = `W/"${entry.mtimeMs.toString(16)}-${entry.size.toString(16)}-${encoding}"`;
+  res.setHeader('ETag', etag);
+  if (req.headers['if-none-match'] === etag) {
+    res.removeHeader('Content-Encoding');
+    res.removeHeader('Content-Length');
+    return res.status(304).end();
+  }
+  if (req.method === 'HEAD') return res.end();
+
+  const stream = fs.createReadStream(target);
+  stream.on('error', (error) => {
+    if (!res.headersSent) next(error);
+    else res.destroy(error);
+  });
+  res.on('close', () => stream.destroy());
+  stream.pipe(res);
+}
+
 const HTML_ALIASES = new Map([
   ['home', '/index.html'],
   ['index', '/index.html'],
@@ -71,6 +235,11 @@ function resolveHtmlFile(requestPath) {
     if (asPage) return asPage;
   }
   const direct = HTML_ROUTES.get(`/${requested}`);
+  // A legacy `name.html` link maps to `pages/name.html` instead of a 404.
+  if (!direct && requested.endsWith('.html')) {
+    const asPageFile = HTML_ROUTES.get(`/pages/${requested}`);
+    if (asPageFile) return asPageFile;
+  }
   if (direct) return direct;
   if (requested.endsWith('.html')) return null;
   return HTML_ROUTES.get(`/${requested}.html`) || null;
@@ -83,6 +252,7 @@ const HEALTH_CACHE_MS = 3000;
 const MAINTENANCE_CACHE_MS = 5000;
 let healthCache = null;
 let maintenanceCache = null;
+let maintenanceRefreshing = false;
 
 function websocketOrigin(origin) {
   try {
@@ -126,12 +296,23 @@ function contentSecurityPolicy() {
       baseUri: ["'self'"],
       objectSrc: ["'none'"],
       frameAncestors: ["'none'"],
+      frameSrc: ["'none'"],
       formAction: ["'self'"],
       scriptSrc: [...scriptSrc],
+      scriptSrcAttr: ["'none'"],
       styleSrc: ["'self'", "'unsafe-inline'"],
-      imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+      imgSrc: [
+        "'self'",
+        'data:',
+        'blob:',
+        'https://res.cloudinary.com',
+        'https://lh3.googleusercontent.com',
+        'https://www.google-analytics.com',
+        'https://www.googletagmanager.com'
+      ],
       fontSrc: ["'self'", 'data:'],
       mediaSrc: ["'self'"],
+      manifestSrc: ["'self'"],
       workerSrc: ["'self'", 'blob:'],
       connectSrc: [...connectSrc],
       ...(env.isProduction ? { upgradeInsecureRequests: [] } : {})
@@ -158,17 +339,21 @@ function guardStateChangingRequests(req, res, next) {
     if (originAllowed(origin)) return next();
     return next(ApiError.forbidden('ORIGIN_NOT_ALLOWED', 'This request came from an untrusted origin'));
   }
-  const isWebhook = req.originalUrl?.startsWith('/api/topup/webhook');
-  if (isWebhook) return next();
+  if (req.originalUrl?.startsWith('/api/topup/webhook')) return next();
 
+  // No Origin and no Referer. Only a browser page proves where it came from.
+  // Browsers send Sec-Fetch-Site on fetch/XHR and on form posts.
   const fetchSite = String(req.get('sec-fetch-site') || '').toLowerCase();
   if (fetchSite === 'cross-site') {
     return next(ApiError.forbidden('ORIGIN_NOT_ALLOWED', 'Cross-site state-changing request blocked'));
   }
-  // In production, authenticated cookie writes without Bearer auth must include an allowed Origin/Referer.
-  const hasSessionCookie = Boolean(req.cookies?.[env.sessionCookie]);
+  // A cookie write needs that proof. A browser never attaches a Bearer token on
+  // its own. Outside production a missing value is accepted, so local scripts
+  // and tests still work.
+  const cookieWrite = Boolean(req.cookies?.[env.sessionCookie]);
   const hasBearer = /^Bearer\s+/i.test(String(req.get('authorization') || ''));
-  if (env.isProduction && hasSessionCookie && !hasBearer && fetchSite !== 'same-origin' && fetchSite !== 'same-site') {
+  const browserProven = fetchSite === 'same-origin' || fetchSite === 'same-site';
+  if (env.isProduction && cookieWrite && !hasBearer && !browserProven) {
     return next(ApiError.forbidden('ORIGIN_REQUIRED', 'Origin header required for authenticated requests'));
   }
   return next();
@@ -177,7 +362,7 @@ function guardStateChangingRequests(req, res, next) {
 function createApp() {
   const app = express();
 
-  app.set('trust proxy', 1);
+  app.set('trust proxy', env.trustProxy);
   app.disable('x-powered-by');
 
   app.set('etag', 'weak');
@@ -188,12 +373,15 @@ function createApp() {
     helmet({
       contentSecurityPolicy: contentSecurityPolicy(),
       crossOriginEmbedderPolicy: false,
-      crossOriginResourcePolicy: { policy: 'cross-origin' }
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+      frameguard: { action: 'deny' },
+      referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+      strictTransportSecurity: { maxAge: 31536000, includeSubDomains: true, preload: true }
     })
   );
 
   app.use((req, res, next) => {
-    res.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    res.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), bluetooth=(), serial=(), browsing-topics=()');
     next();
   });
   app.use((req, res, next) => {
@@ -252,27 +440,44 @@ function createApp() {
     res.status(status).json(payload);
   });
 
-  async function getMaintenanceState() {
-    if (maintenanceCache && Date.now() - maintenanceCache.at < MAINTENANCE_CACHE_MS) {
-      return maintenanceCache.payload;
-    }
-    try {
-      const { data } = await admin
+  function refreshMaintenanceState() {
+    if (maintenanceRefreshing) return;
+    maintenanceRefreshing = true;
+    Promise.resolve()
+      .then(() => admin
         .from('app_settings')
         .select('value')
         .eq('key', 'maintenance')
-        .maybeSingle();
-      const payload = {
-        maintenance: Boolean(data?.value?.enabled),
-        message: data?.value?.message || '',
-        ends_at: data?.value?.ends_at || null
-      };
-      maintenanceCache = { at: Date.now(), payload };
-      return payload;
-    } catch (_) {
-      return { maintenance: false, message: '', ends_at: null };
-    }
+        .maybeSingle())
+      .then(({ data }) => {
+        maintenanceCache = {
+          at: Date.now(),
+          payload: {
+            maintenance: Boolean(data?.value?.enabled),
+            message: data?.value?.message || '',
+            ends_at: data?.value?.ends_at || null
+          }
+        };
+      })
+      .catch(() => {})
+      .finally(() => { maintenanceRefreshing = false; });
   }
+
+  async function getMaintenanceState() {
+    if (maintenanceCache) {
+      // Serve the cached value immediately and refresh in the background. A
+      // slow database must never delay HTML or API responses on the hot path.
+      if (Date.now() - maintenanceCache.at >= MAINTENANCE_CACHE_MS) refreshMaintenanceState();
+      return maintenanceCache.payload;
+    }
+    // First request after boot: do not wait on the database. Warm the cache in
+    // the background and assume normal operation for this one request.
+    refreshMaintenanceState();
+    return { maintenance: false, message: '', ends_at: null };
+  }
+
+  // Warm the maintenance cache at boot so the first visitor does not pay for it.
+  refreshMaintenanceState();
 
   app.get('/api/maintenance', async (req, res, next) => {
     try {
@@ -355,6 +560,8 @@ function createApp() {
       next();
     });
 
+    app.use(servePrecompressed);
+
     app.use(
       express.static(FRONTEND_DIR, {
         extensions: ['html'],
@@ -362,15 +569,7 @@ function createApp() {
         maxAge: 0,
         immutable: false,
         setHeaders(res, filePath) {
-          if (/\.html?$/i.test(filePath)) {
-            res.setHeader('Cache-Control', 'no-cache');
-          } else if (env.isProduction && /\.(?:js|mjs|css)$/i.test(filePath)) {
-            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-          } else if (/\.(?:png|jpe?g|gif|webp|svg|ico|woff2?|ttf|otf)$/i.test(filePath)) {
-            res.setHeader('Cache-Control', env.isProduction ? 'public, max-age=604800, immutable' : 'no-cache');
-          } else {
-            res.setHeader('Cache-Control', 'no-cache');
-          }
+          res.setHeader('Cache-Control', staticCacheControl(filePath));
         }
       })
     );
@@ -393,10 +592,24 @@ function createApp() {
         } catch (_) {}
       }
       const file = resolveHtmlFile(req.path);
+      if (!file) {
+        if (req.path === '/admin' || req.path.startsWith('/admin/')) {
+          const adminIndex = HTML_ROUTES.get('/admin/index.html');
+          if (adminIndex) {
+            res.setHeader('Cache-Control', 'no-cache');
+            return res.sendFile(adminIndex);
+          }
+        }
+        res.setHeader('Cache-Control', 'no-cache');
+        const notFoundFile = HTML_ROUTES.get('/404.html') || path.join(FRONTEND_DIR, '404.html');
+        return res.status(404).sendFile(notFoundFile, (error) => {
+          if (error) return res.status(404).send('Not found');
+        });
+      }
       res.setHeader('Cache-Control', 'no-cache');
-      return res.sendFile(file || path.join(FRONTEND_DIR, 'index.html'), (error) => {
+      return res.sendFile(file, (error) => {
         if (error) {
-          if (error.code === 'ENOENT') return res.sendFile(path.join(FRONTEND_DIR, 'index.html'));
+          if (error.code === 'ENOENT') return res.status(404).send('Not found');
           return next(error);
         }
       });

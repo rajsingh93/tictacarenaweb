@@ -20,6 +20,9 @@ function jsonLimiter(limit, windowMs) {
 }
 
 const authLimiter = jsonLimiter(40, 15 * 60 * 1000);
+// The banned screen polls its own status. It is read-only and must not eat the
+// login/signup budget, especially when several tabs are open.
+const banStatusLimiter = jsonLimiter(120, 15 * 60 * 1000);
 
 const verificationStatusLimiter = jsonLimiter(240, 15 * 60 * 1000);
 const resendVerificationLimiter = jsonLimiter(6, 15 * 60 * 1000);
@@ -31,6 +34,7 @@ const apiLimiter = jsonLimiter(900, 60 * 1000);
 
 module.exports = {
   authLimiter,
+  banStatusLimiter,
   verificationStatusLimiter,
   resendVerificationLimiter,
   adminAuthLimiter,

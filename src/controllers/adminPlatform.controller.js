@@ -54,14 +54,9 @@ async function updateUser(req, res) {
 }
 
 async function banUser(req, res) {
+  // The ban service sends the realtime event, ends the live match and closes
+  // every socket for the account. No second, blind disconnect here.
   const result = await platform.setBan(req.user, req, req.params.id, req.body);
-  if (req.body.ban) {
-    try {
-      req.app.get('io')?.in(`user:${req.params.id}`).disconnectSockets(true);
-    } catch (_) {
-
-    }
-  }
   res.json(result);
 }
 
@@ -416,6 +411,26 @@ async function revokeAdminSession(req, res) {
   res.json(await system.revokeAdminSession(req.user, req, req.params.id));
 }
 
+async function staffDirectory(req, res) {
+  res.json(await adminSecurity.staffDirectory(req.adminAccess));
+}
+
+async function updateStaff(req, res) {
+  res.json(await adminSecurity.updateStaff(req.adminAccess, req.params.id, req.body, req));
+}
+
+async function revokeStaffSessions(req, res) {
+  res.json(await adminSecurity.revokeStaffSessions(req.adminAccess, req.params.id, req));
+}
+
+async function staffHistory(req, res) {
+  res.json(await adminSecurity.staffHistory(req.adminAccess, req.query));
+}
+
+async function staffActivity(req, res) {
+  res.json(await adminSecurity.staffActivity(req.adminAccess, req.query));
+}
+
 async function loginEvents(req, res) {
   res.json(await system.listLoginEvents(req.query));
 }
@@ -442,6 +457,10 @@ async function metricsSnapshot(req, res) {
 
 async function errors(req, res) {
   res.json(await system.listErrors(req.query));
+}
+
+async function errorDetail(req, res) {
+  res.json(await system.errorDetail(req.params.id));
 }
 
 async function resolveError(req, res) {
@@ -621,6 +640,11 @@ module.exports = {
   updateTicket,
   supportAnalytics,
   securityOverview,
+  staffDirectory,
+  updateStaff,
+  revokeStaffSessions,
+  staffHistory,
+  staffActivity,
   assignRole,
   updateAdminPolicy,
   adminSessions,
@@ -632,6 +656,7 @@ module.exports = {
   health,
   metricsSnapshot,
   errors,
+  errorDetail,
   resolveError,
   performance,
   flags,

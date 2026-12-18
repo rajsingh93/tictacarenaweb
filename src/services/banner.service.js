@@ -31,7 +31,7 @@ async function activeBanners() {
       const rows = await many(
         admin
           .from('banners')
-          .select('id, tag, title, sub, decor_emoji, sort_order')
+          .select('tag, title, sub')
           .eq('is_active', true)
           .order('sort_order', { ascending: true })
           .limit(10),

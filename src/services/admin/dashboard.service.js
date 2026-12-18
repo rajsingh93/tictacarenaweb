@@ -24,12 +24,19 @@ function delta(current, previous) {
   };
 }
 
-async function audienceStats() {
-  const since = (days) => new Date(Date.now() - days * 86400000).toISOString();
-  const [dau, wau, mau, guests, totalUsers, sessionsActive] = await Promise.all([
-    count(admin.from('users').select('id', { count: 'exact', head: true }).eq('is_bot', false).gte('last_seen', since(1))).catch(() => 0),
-    count(admin.from('users').select('id', { count: 'exact', head: true }).eq('is_bot', false).gte('last_seen', since(7))).catch(() => 0),
-    count(admin.from('users').select('id', { count: 'exact', head: true }).eq('is_bot', false).gte('last_seen', since(30))).catch(() => 0),
+// DAU/WAU/MAU all read the same column, so one bounded scan of recent
+// last_seen values replaces three separate exact counts. Cached briefly
+// because the dashboard polls every 60s.
+let audienceCache = { value: null, expires: 0 };
+
+async function computeAudience() {
+  const now = Date.now();
+  const since30 = new Date(now - 30 * 86400000).toISOString();
+  const [seen, guests, totalUsers, sessionsActive] = await Promise.all([
+    many(
+      admin.from('users').select('last_seen').eq('is_bot', false).gte('last_seen', since30).limit(20000),
+      'Could not load audience activity'
+    ).catch(() => []),
     count(admin.from('users').select('id', { count: 'exact', head: true }).eq('is_anonymous', true)).catch(() => 0),
     count(admin.from('users').select('id', { count: 'exact', head: true }).eq('is_bot', false)).catch(() => 0),
     count(
@@ -40,36 +47,63 @@ async function audienceStats() {
         .gt('expires_at', new Date().toISOString())
     ).catch(() => 0)
   ]);
-  return { dau, wau, mau, guests, totalUsers, sessionsActive };
+
+  const day = now - 86400000;
+  const week = now - 7 * 86400000;
+  let dau = 0;
+  let wau = 0;
+  for (const row of seen) {
+    const at = row?.last_seen ? new Date(row.last_seen).getTime() : 0;
+    if (!at) continue;
+    if (at >= day) dau += 1;
+    if (at >= week) wau += 1;
+  }
+  return { dau, wau, mau: seen.length, guests, totalUsers, sessionsActive };
+}
+
+async function audienceStats() {
+  if (audienceCache.value && audienceCache.expires > Date.now()) return audienceCache.value;
+  const value = await computeAudience();
+  audienceCache = { value, expires: Date.now() + 30_000 };
+  return value;
 }
 
 async function dashboard(input = {}) {
+  // The shell badges and alert dialog only need queue counts, the online
+  // count and the newest players. Skip the analytics RPCs for that request.
+  if (input.brief === 'badges') {
+    const [alerts, onlineInDb, recentUsers] = await Promise.all([
+      alertCounts().catch(() => ({})),
+      count(admin.from('users').select('id', { count: 'exact', head: true }).eq('is_online', true).eq('is_bot', false)).catch(() => 0),
+      many(
+        admin
+          .from('users')
+          .select('id, username, email, created_at')
+          .eq('is_bot', false)
+          .order('created_at', { ascending: false })
+          .limit(4),
+        'Could not load recent registrations'
+      ).catch(() => [])
+    ]);
+    return { brief: true, alerts, live: { onlineInDb }, recentUsers, generatedAt: new Date().toISOString() };
+  }
   const window = adminOverview.range(input);
   const previous = previousRange(window);
-  const [overview, recentUsers, alerts, flags, campaigns, live, audience, previousData] = await Promise.all([
+  const [overview, recentUsers, alerts, flags, live, audience, previousData] = await Promise.all([
     adminOverview.overview({ start: window.start, end: window.end }),
     many(
       admin
         .from('users')
-        .select('id, username, email, avatar_emoji, avatar_url, level, is_verified, created_at')
+        .select('id, username, level, is_verified, created_at')
         .eq('is_bot', false)
         .order('created_at', { ascending: false })
         .limit(10),
       'Could not load recent registrations'
     ).catch(() => []),
     alertCounts().catch(() => ({})),
-    one(
-      admin.from('feature_flags').select('key, enabled').eq('enabled', true).limit(50),
+    many(
+      admin.from('feature_flags').select('key').eq('enabled', true).limit(50),
       'Could not load feature flags'
-    ).catch(() => []),
-    one(
-      admin
-        .from('notification_campaigns')
-        .select('id, name, status, scheduled_at, recipient_count')
-        .in('status', ['scheduled', 'sending'])
-        .order('scheduled_at', { ascending: true })
-        .limit(5),
-      'Could not load campaigns'
     ).catch(() => []),
     liveState(),
     audienceStats(),
@@ -80,6 +114,41 @@ async function dashboard(input = {}) {
   const active = Number(summary.activeUsers) || 0;
   const totalUsers = Number(summary.totalUsers) || 0;
   const previousSummary = previousData?.summary || {};
+  const series = overview.series || {};
+  const prevSeries = previousData?.series || {};
+  const newUsers = series.signups || [];
+  const activeUsers = series.activeUsers || [];
+
+  // Split active players into accounts created inside the range (new) and
+  // everyone else (returning). Both arrays align with series.labels.
+  const daily = {
+    labels: series.labels || [],
+    newUsers,
+    returningUsers: activeUsers.map((value, index) =>
+      Math.max(0, (Number(value) || 0) - (Number(newUsers[index]) || 0))
+    ),
+    matches: series.matches || []
+  };
+
+  // Roll the daily series into weeks so the dashboard can switch resolution
+  // without a second request.
+  const weekly = { labels: [], newUsers: [], returningUsers: [], matches: [] };
+  for (let i = 0; i < daily.labels.length; i += 7) {
+    const roll = (values) =>
+      values.slice(i, i + 7).reduce((sum, value) => sum + (Number(value) || 0), 0);
+    weekly.labels.push(daily.labels[i]);
+    weekly.newUsers.push(roll(daily.newUsers));
+    weekly.returningUsers.push(roll(daily.returningUsers));
+    weekly.matches.push(roll(daily.matches));
+  }
+
+  const social = {
+    labels: series.labels || [],
+    messages: series.messages || [],
+    signups: newUsers,
+    previousSignups: prevSeries.signups || [],
+    previousMatches: prevSeries.matches || []
+  };
   const guestShare = audience.totalUsers ? Math.round((audience.guests / audience.totalUsers) * 1000) / 10 : 0;
 
   return {
@@ -106,10 +175,20 @@ async function dashboard(input = {}) {
         Number(previousSummary.chatMessages) + Number(previousSummary.worldMessages)
       )
     },
+    economy: overview.economy
+      ? {
+          circulatingCoins: overview.economy.circulatingCoins,
+          totalEarned: overview.economy.totalEarned,
+          totalSpent: overview.economy.totalSpent,
+          transactionCount: overview.economy.transactionCount,
+          revenueCents: overview.economy.revenueCents
+        }
+      : null,
+    seriesByPeriod: { daily, weekly },
+    social,
     recentUsers,
     alerts,
-    enabledFlags: Array.isArray(flags) ? flags : [],
-    campaigns: Array.isArray(campaigns) ? campaigns : [],
+    enabledFlags: Array.isArray(flags) ? flags.map((flag) => flag.key) : [],
     live,
     generatedAt: new Date().toISOString()
   };

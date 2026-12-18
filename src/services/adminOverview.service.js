@@ -30,15 +30,38 @@ function range(input = {}) {
   };
 }
 
-async function overview(input = {}, { live = null } = {}) {
-  const window = range(input);
-  const [data, economy, admins, recentActivity, version] = await Promise.all([
+// The two aggregate RPCs scan users, matches, coin_transactions and topup_orders.
+// The dashboard reloads every 60s, so a 30s range-keyed cache removes duplicate
+// scans without ever showing data older than one refresh cycle.
+const AGGREGATE_TTL_MS = 30_000;
+const aggregateCache = new Map();
+
+async function cachedAggregates(window) {
+  const key = `${window.start}|${window.end}`;
+  const hit = aggregateCache.get(key);
+  if (hit && hit.expires > Date.now()) return hit.value;
+
+  const [data, economy] = await Promise.all([
     rpc('get_admin_overview', { p_start: window.start, p_end: window.end }, 'Could not load dashboard analytics'),
     rpc(
       'get_admin_economy_summary',
       { p_start: window.start, p_end: window.end },
       'Could not load economy analytics'
-    ),
+    )
+  ]);
+
+  const value = { data, economy };
+  aggregateCache.set(key, { value, expires: Date.now() + AGGREGATE_TTL_MS });
+  if (aggregateCache.size > 50) {
+    aggregateCache.delete(aggregateCache.keys().next().value);
+  }
+  return value;
+}
+
+async function overview(input = {}, { live = null } = {}) {
+  const window = range(input);
+  const [aggregates, admins, recentActivity, version] = await Promise.all([
+    cachedAggregates(window),
     count(
       admin
         .from('admin_security')
@@ -48,6 +71,7 @@ async function overview(input = {}, { live = null } = {}) {
     audit.recent(6).catch(() => []),
     settingsService.version().catch(() => null)
   ]);
+  const { data, economy } = aggregates;
 
   return {
     range: window,
@@ -77,13 +101,8 @@ async function overview(input = {}, { live = null } = {}) {
 async function analytics(input = {}) {
   const window = range(input);
 
-  const [data, economy, topPlayers] = await Promise.all([
-    rpc('get_admin_overview', { p_start: window.start, p_end: window.end }, 'Could not load analytics'),
-    rpc(
-      'get_admin_economy_summary',
-      { p_start: window.start, p_end: window.end },
-      'Could not load economy analytics'
-    ),
+  const [aggregates, topPlayers] = await Promise.all([
+    cachedAggregates(window),
     many(
       admin
         .from('users')
@@ -94,6 +113,7 @@ async function analytics(input = {}) {
       'Could not load top players'
     ).catch(() => [])
   ]);
+  const { data, economy } = aggregates;
 
   const modes = { ranked: 0, friendly: 0, training: 0, ...(data?.modes || {}) };
 

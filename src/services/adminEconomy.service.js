@@ -64,7 +64,7 @@ async function listTransactions(query = {}) {
 
   let base = admin
     .from('coin_transactions')
-    .select('id, user_id, amount, type, description, reference_type, reference_id, created_at, user:users(id, username, email, avatar_emoji, avatar_url)', { count: 'exact' });
+    .select('id, user_id, amount, type, description, reference_type, reference_id, created_at, user:users(id, username, avatar_emoji, avatar_url)', { count: 'exact' });
   if (type) base = base.eq('type', type);
   if (direction === 'credit') base = base.gt('amount', 0);
   if (direction === 'debit') base = base.lt('amount', 0);
@@ -93,7 +93,6 @@ async function listTransactions(query = {}) {
       ? {
           id: row.user.id,
           username: row.user.username,
-          email: row.user.email,
           avatar_emoji: row.user.avatar_emoji,
           avatar_url: row.user.avatar_url
         }

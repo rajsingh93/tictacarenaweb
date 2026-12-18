@@ -4,7 +4,6 @@ const crypto = require('crypto');
 const env = require('../config/env');
 const { admin, one, many, rpc } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
-const { SESSION_USER_COLUMNS, sessionUser } = require('../utils/mappers');
 
 const PAYMENT_METHODS = ['card', 'paypal', 'apple_pay', 'google_pay'];
 
@@ -105,11 +104,6 @@ async function createOrder(user, { packageId, paymentMethod }) {
     'Could not complete your order'
   );
 
-  const refreshed = await one(
-    admin.from('users').select(SESSION_USER_COLUMNS).eq('id', user.id).single(),
-    'Could not refresh your account'
-  );
-
   return {
     message: `+${order.coins.toLocaleString()} coins added!`,
     order: {
@@ -122,9 +116,8 @@ async function createOrder(user, { packageId, paymentMethod }) {
       created_at: order.created_at,
       completed_at: new Date().toISOString()
     },
-    coins: completed?.coins ?? refreshed.coins,
-    sandbox: true,
-    user: sessionUser(refreshed)
+    coins: completed?.coins,
+    sandbox: true
   };
 }
 

@@ -4,6 +4,8 @@ const supportService = require('../services/support.service');
 const bannerService = require('../services/banner.service');
 const statsService = require('../services/stats.service');
 const adminContent = require('../services/adminContent.service');
+const settingsService = require('../services/settings.service');
+const featureFlagService = require('../services/featureFlag.service');
 const reportService = require('../services/report.service');
 const env = require('../config/env');
 const metrics = require('../utils/metrics');
@@ -30,13 +32,25 @@ async function replyMyTicket(req, res) {
 
 async function config(req, res) {
   res.set('Cache-Control', 'public, max-age=60, s-maxage=60, stale-while-revalidate=300');
-  res.set('Vary', 'Accept-Encoding');
-  const [site, publicConfig] = await Promise.all([adminContent.publicSite(), bannerService.publicConfig()]);
+  res.set('Vary', 'Origin, Accept-Encoding');
+  // The runtime config needs only flags, branding and version. Calling the
+  // full CMS site snapshot here also queried pages, redirects and SEO data
+  // that this endpoint never returned.
+  const [publicConfig, branding, version, flagRows] = await Promise.all([
+    bannerService.publicConfig(),
+    settingsService.branding().catch(() => ({})),
+    settingsService.version().catch(() => null),
+    featureFlagService.all().catch(() => ({}))
+  ]);
+  const flags = {};
+  for (const [key, value] of Object.entries(flagRows || {})) {
+    flags[key] = Boolean(value?.enabled);
+  }
   res.json({
     ...publicConfig,
-    flags: site.flags,
-    branding: site.branding,
-    version: site.version,
+    flags,
+    branding,
+    version,
     topup: { live: Boolean(env.topupSandbox) }
   });
 }
@@ -55,6 +69,27 @@ async function stats(req, res) {
 
 async function clientMetrics(req, res) {
   metrics.recordClientReport(req.body);
+  res.status(204).end();
+}
+
+async function trackVisit(req, res) {
+  const body = req.body || {};
+  let keyword = body.keyword;
+  if (!keyword && body.referrer) {
+    try {
+      const url = new URL(body.referrer);
+      keyword = url.searchParams.get('q') || url.searchParams.get('p') || url.searchParams.get('query') || '';
+    } catch (_) {
+      keyword = '';
+    }
+  }
+  metrics.recordClientReport({
+    url: body.url || req.headers.referer,
+    referrer: body.referrer || req.headers.referer,
+    keyword,
+    userAgent: body.userAgent || req.headers['user-agent'],
+    ip: req.ip || req.headers['x-forwarded-for']
+  });
   res.status(204).end();
 }
 
@@ -97,6 +132,7 @@ module.exports = {
   banners,
   stats,
   clientMetrics,
+  trackVisit,
   report,
   cmsSite,
   cmsPage,

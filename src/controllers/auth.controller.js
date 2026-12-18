@@ -7,6 +7,7 @@ const presence = require('../socket/presence');
 const { setSessionCookie, clearSessionCookie } = require('../utils/cookies');
 const { signSession } = require('../utils/jwt');
 const { invalidateUserCache } = require('../middleware/auth');
+const { sessionUser, minimalSessionUser } = require('../utils/mappers');
 const loginGuard = require('../utils/loginGuard');
 const env = require('../config/env');
 
@@ -14,6 +15,9 @@ function publicResult(result) {
   if (!result || !result.sessionToken) return result;
 
   const { sessionToken, ...rest } = result;
+  // Login/signup/guest flows redirect straight to the dashboard, which loads
+  // the full account snapshot. Keep the hand-off payload to the shell fields.
+  if (rest.user) rest.user = minimalSessionUser(rest.user);
   return rest;
 }
 
@@ -57,6 +61,7 @@ async function logout(req, res) {
   if (req.user) {
     invalidateUserCache(req.user.id);
     await userService.setOnline(req.user.id, false);
+    await authService.revokeSessions(req.user.id);
     presence.disconnectUser(req.user.id);
   }
   statsService.invalidateCache();
@@ -87,22 +92,41 @@ async function googleCallback(req, res) {
 }
 
 async function me(req, res) {
+  if (req.query?.minimal === '1') {
+    return res.json({ user: minimalSessionUser(req.user) });
+  }
+  if (req.query?.meta === '1') {
+    return res.json(await authService.meMeta(req.user));
+  }
   const [data, extras] = await Promise.all([
     authService.me(req.user),
     userService.me(req.user)
   ]);
-  res.json({ ...data, user: extras.user, equipped: extras.equipped });
+  return res.json({ ...data, user: extras.user, equipped: extras.equipped });
 }
 
 async function session(req, res) {
   if (!req.user) {
     return res.json({ authenticated: false, user: null });
   }
+  if (req.query?.minimal === '1') {
+    return res.json({ authenticated: true, user: minimalSessionUser(req.user) });
+  }
   const [data, extras] = await Promise.all([
     authService.me(req.user),
     userService.me(req.user)
   ]);
   return res.json({ authenticated: true, ...data, user: extras.user, equipped: extras.equipped });
+}
+
+/**
+ * Returns only the ban state of the session token's own account. It works
+ * without passing the account gate so the banned screen can refresh itself and
+ * detect an unban or a temporary ban that has expired.
+ */
+async function banStatus(req, res) {
+  const token = req.cookies?.[env.sessionCookie] || null;
+  res.json(await authService.banStatusFor(token));
 }
 
 async function changePassword(req, res) {
@@ -162,6 +186,7 @@ module.exports = {
   verificationStatus,
   resendVerification,
   login,
+  banStatus,
   logout,
   forgotPassword,
   resetPassword,

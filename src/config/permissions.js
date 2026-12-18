@@ -58,12 +58,16 @@ const PERMISSIONS = Object.freeze({
   'cms.manage': 'Edit CMS pages, SEO and redirects',
   'support.view': 'View support tickets',
   'support.manage': 'Reply to, assign and resolve support tickets',
+  'staff.view': 'View the staff directory and their security state',
+  'staff.manage': 'Add, change, suspend and remove staff accounts',
   'security.view': 'View administrators and login security',
   'security.manage': 'Manage administrators, 2FA policy and IP restrictions',
   'system.view': 'View system health, logs and jobs',
   'system.manage': 'Manage maintenance, feature flags and scheduled jobs',
   'settings.view': 'View game and platform configuration',
   'settings.manage': 'Edit game rules and platform configuration',
+  'platform.view': 'View domains, integrations, alerts, incidents and backups',
+  'platform.manage': 'Manage monitored endpoints, alert rules, incidents and backups',
   'audit.view': 'View and verify the audit trail',
   'exports.run': 'Generate CSV and Excel exports',
   'bulk.run': 'Run bulk operations',
@@ -88,6 +92,7 @@ const READ_ONLY = [
   'security.view',
   'system.view',
   'settings.view',
+  'platform.view',
   'audit.view',
   'exports.run',
   'search.use'
@@ -95,8 +100,9 @@ const READ_ONLY = [
 
 const ROLE_PERMISSIONS = Object.freeze({
   super_admin: ALL_PERMISSIONS,
-  admin: ALL_PERMISSIONS.filter(
-    (permission) => !['users.roles', 'security.manage'].includes(permission)
+    admin: ALL_PERMISSIONS.filter(
+    (permission) =>
+      !['users.roles', 'security.manage', 'staff.view', 'staff.manage'].includes(permission)
   ),
   moderator: [
     'dashboard.view',
@@ -112,6 +118,7 @@ const ROLE_PERMISSIONS = Object.freeze({
     'moderation.view',
     'moderation.manage',
     'support.view',
+    'platform.view',
     'search.use'
   ],
   support: [

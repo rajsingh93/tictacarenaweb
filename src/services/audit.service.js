@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { admin, one, many } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
 const { cleanText, cleanMultiline } = require('../utils/sanitize');
+const { searchTerm } = require('../utils/adminQuery');
 const { normalizeIp } = require('../utils/ip');
 
 async function record(adminUser, action, options = {}) {
@@ -53,7 +54,7 @@ async function list({
 } = {}) {
   const size = Math.min(Math.max(Number(limit) || 50, 1), 200);
   const current = Math.min(Math.max(Number(page) || 1, 1), 10000);
-  const search = cleanText(q, 80).replace(/[(),%*]/g, '').trim();
+  const search = searchTerm(q, 80);
 
   let query = admin.from('admin_activity').select(AUDIT_COLUMNS, { count: 'exact' });
   if (action) query = query.eq('action', cleanText(action, 80));

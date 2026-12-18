@@ -42,7 +42,7 @@ async function publicStats() {
         many(
           admin
             .from('users')
-            .select('id, username, avatar_url, avatar_emoji, rank_title, level, score, wins, losses')
+            .select('id, username, avatar_url, avatar_emoji, rank_title, level, score')
             .eq('is_bot', false)
             .or('is_banned.eq.false,is_banned.is.null')
             .gt('score', 0)
@@ -59,9 +59,14 @@ async function publicStats() {
         matches,
         online,
         topPlayers: topPlayers.map((player) => ({
-          ...player,
-          rank_title: rankTitleForScore(player.score, player.rank_title),
-          rank: rankDetailsForScore(player.score, player.rank_title)
+          id: player.id,
+          username: player.username,
+          avatar_url: player.avatar_url,
+          avatar_emoji: player.avatar_emoji,
+          level: player.level,
+          score: Number(player.score) || 0,
+          rank_title: rankTitleForScore(player.score),
+          rank: rankDetailsForScore(player.score)
         }))
       };
       statsCacheExpiry = Date.now() + STATS_TTL_MS;

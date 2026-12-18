@@ -60,7 +60,7 @@ async function logout(req, res) {
 }
 
 async function me(req, res) {
-  res.json(adminSecurity.mePayload(req));
+  res.json(await adminSecurity.mePayload(req));
 }
 
 async function start2fa(req, res) {
@@ -80,8 +80,12 @@ async function recoveryCodes(req, res) {
 }
 
 async function sessions(req, res) {
+  // Clamp the client-supplied limit; the service default (30) only applies when
+  // the value is undefined, so ?limit=100000 used to pass straight through.
+  const requested = Number(req.query.limit);
+  const limit = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), 100) : undefined;
   res.json({
-    sessions: await adminSecurity.listSessions(req.adminAccess.user_id, { limit: req.query.limit })
+    sessions: await adminSecurity.listSessions(req.adminAccess.user_id, { limit })
   });
 }
 

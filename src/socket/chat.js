@@ -2,16 +2,13 @@
 
 const chatService = require('../services/chat.service');
 const restrictionService = require('../services/restriction.service');
-const presence = require('./presence');
 const realtime = require('./realtime');
 const { createRateLimiter, limited } = require('./rateLimit');
 
 let io = null;
 
 function sendToUser(userId, event, payload) {
-  presence.socketsFor(userId).forEach((socketId) => {
-    io.to(socketId).emit(event, payload);
-  });
+  realtime.toUser(userId, event, payload);
 }
 
 function guestBlocked(socket, event) {
@@ -193,6 +190,7 @@ function setupChatHandlers(socketServer) {
 
     socket.on('chat:markAllRead', async () => {
       if (guestBlocked(socket, 'chat:error')) return;
+      if (!readLimiter()) return;
       try {
         const data = await chatService.list(user);
         await Promise.all(

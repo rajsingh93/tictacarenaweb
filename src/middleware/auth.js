@@ -5,7 +5,9 @@ const { admin } = require('../config/supabase');
 const { verify, decode } = require('../utils/jwt');
 const { ApiError } = require('../utils/ApiError');
 const { getAuthUserById, providersForAuthUser } = require('../utils/authUsers');
+const banService = require('../services/ban.service');
 
+const SUPPORT_COOKIE = 'tta_support';
 const USER_CACHE = new Map();
 const USER_CACHE_TTL = 15 * 1000;
 const USER_PROMISES = new Map();
@@ -20,7 +22,7 @@ const ACCOUNT_ROLES = Object.freeze({
 });
 
 const DB_USER_COLUMNS =
-  'id, auth_user_id, username, email, is_admin, is_verified, email_verified, is_anonymous, guest_upgrade_email, guest_upgrade_username, guest_upgraded_at, is_banned, ban_reason, banned_until, is_bot, bio, level, xp, xp_to_next, coins, score, wins, losses, draws, rank_title, is_online, avatar_url, avatar_emoji, last_seen, last_login_date, login_streak, created_at, session_invalid_before';
+  'id, auth_user_id, username, email, is_admin, is_verified, email_verified, is_anonymous, guest_upgrade_email, guest_upgrade_username, guest_upgraded_at, is_banned, ban_reason, banned_until, last_admin_action_at, is_bot, bio, level, xp, xp_to_next, coins, score, wins, losses, draws, rank_title, is_online, avatar_url, avatar_emoji, last_seen, last_login_date, login_streak, created_at, session_invalid_before';
 
 function isPlaceholderEmail(email) {
   return GUEST_PLACEHOLDER_RE.test(String(email || '').trim());
@@ -65,10 +67,11 @@ function clearExpiredSuspension(user) {
   user.ban_reason = null;
   admin
     .from('users')
-    .update({ is_banned: false, banned_until: null, ban_reason: null })
+    .update({ is_banned: false, banned_until: null, ban_reason: null, banned_by: null })
     .eq('id', user.id)
     .then(() => {})
     .catch(() => {});
+  banService.markBanChanged();
   return user;
 }
 
@@ -156,7 +159,7 @@ function isJwtFormat(token) {
   return typeof token === 'string' && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token.trim());
 }
 
-async function fetchDbUserBy({ id = null, authUserId = null, knownAuthUser = undefined }) {
+async function fetchDbUserBy({ id = null, authUserId = null, knownAuthUser = undefined, allowBanned = false }) {
   let query = admin.from('users').select(DB_USER_COLUMNS);
   if (id != null) query = query.eq('id', id);
   else query = query.eq('auth_user_id', authUserId);
@@ -165,14 +168,14 @@ async function fetchDbUserBy({ id = null, authUserId = null, knownAuthUser = und
   if (error) throw new ApiError(502, 'DATABASE_ERROR', 'Could not load your account');
   if (!dbUser) throw ApiError.unauthorized('SESSION_USER_MISSING', 'Account no longer exists');
   clearExpiredSuspension(dbUser);
-  if (dbUser.is_banned) throw ApiError.forbidden('ACCOUNT_BANNED', 'This account has been banned');
+  if (!allowBanned) banService.assertNotBanned(dbUser);
 
   const synced = await reconcileUserWithSupabase(dbUser, knownAuthUser);
   setCachedUser(synced.id, synced);
   return synced;
 }
 
-async function loadUserFromToken(token) {
+async function loadUserFromToken(token, { allowBanned = false } = {}) {
   let sessionPayload = null;
   let sessionVerifyError = null;
   try {
@@ -192,16 +195,13 @@ async function loadUserFromToken(token) {
     if (!data) {
       let promise = USER_PROMISES.get(userId);
       if (!promise) {
-        promise = fetchDbUserBy({ id: userId }).finally(() => USER_PROMISES.delete(userId));
+        promise = fetchDbUserBy({ id: userId, allowBanned }).finally(() => USER_PROMISES.delete(userId));
         USER_PROMISES.set(userId, promise);
       }
       data = await promise;
     } else {
       clearExpiredSuspension(data);
-      if (data.is_banned) {
-        USER_CACHE.delete(userId);
-        throw ApiError.forbidden('ACCOUNT_BANNED', 'This account has been banned');
-      }
+      if (!allowBanned) banService.assertNotBanned(data);
     }
 
     assertSessionNotRevoked(sessionPayload, data);
@@ -220,7 +220,7 @@ async function loadUserFromToken(token) {
 
   const authUser = authRes.user;
   const decoded = decode(token) || {};
-  const data = await fetchDbUserBy({ authUserId: authUser.id, knownAuthUser: authUser });
+  const data = await fetchDbUserBy({ authUserId: authUser.id, knownAuthUser: authUser, allowBanned });
   assertSessionNotRevoked(decoded, data);
   return applyAccessContext(data);
 }
@@ -407,10 +407,75 @@ function requirePermission(permission) {
   };
 }
 
+/**
+ * Support-only authentication.
+ *
+ * A normally banned account is allowed through only on the support routes that
+ * call these guards. The session cookie (banned while signed in) or the
+ * short-lived support cookie (blocked at sign-in) proves the identity, and no
+ * other route in the app uses either path with a ban bypassed.
+ */
+async function authenticateSupport(req) {
+  const sessionToken = sessionTokenFromRequest(req);
+  if (sessionToken) {
+    try {
+      return await loadUserFromToken(sessionToken, { allowBanned: true });
+    } catch (error) {
+      if (!req.cookies?.[SUPPORT_COOKIE]) throw error;
+    }
+  }
+
+  const supportToken = req.cookies?.[SUPPORT_COOKIE];
+  if (!supportToken) throw ApiError.unauthorized('NO_SESSION', 'Please sign in to continue');
+
+  const payload = verify(supportToken);
+  if (payload?.purpose !== 'support') {
+    throw ApiError.unauthorized('INVALID_TOKEN', 'Invalid support access');
+  }
+  const userId = Number(payload.sub);
+  if (!Number.isInteger(userId) || userId <= 0) {
+    throw ApiError.unauthorized('INVALID_TOKEN', 'Invalid support access');
+  }
+  return fetchDbUserBy({ id: userId, allowBanned: true });
+}
+
+function supportAccount(user) {
+  if (user.email_verified !== true && user.is_anonymous !== true) {
+    throw new ApiError(
+      403,
+      'EMAIL_NOT_VERIFIED',
+      'Please verify your email address before continuing.',
+      { email: user.email }
+    );
+  }
+  return applyAccessContext(user);
+}
+
+async function requireSupportAuth(req, res, next) {
+  try {
+    req.user = supportAccount(await authenticateSupport(req));
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function optionalSupportAuth(req, res, next) {
+  try {
+    req.user = supportAccount(await authenticateSupport(req));
+  } catch (_) {
+    req.user = null;
+  }
+  next();
+}
+
 module.exports = {
   ACCOUNT_ROLES,
+  SUPPORT_COOKIE,
   requireAuth,
   optionalAuth,
+  requireSupportAuth,
+  optionalSupportAuth,
   requireFullAccount,
   requirePermission,
   isOwner,

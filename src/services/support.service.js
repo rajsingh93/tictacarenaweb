@@ -1,6 +1,7 @@
 'use strict';
 
 const { admin, one, many } = require('../utils/db');
+const { isPlaceholderEmail } = require('../middleware/auth');
 const { cleanText, cleanMultiline } = require('../utils/sanitize');
 const { ApiError } = require('../utils/ApiError');
 
@@ -10,13 +11,22 @@ async function create(user, input) {
   const category = CATEGORIES.has(input.category) ? input.category : 'general';
   const message = cleanMultiline(input.message, 5000);
   const subject = cleanText(input.subject, 160) || cleanText(message, 80) || 'Player support request';
+  // A signed-in account always replies on its verified email. Guests carry a
+  // placeholder address, so the typed email is used for them and for the
+  // public contact form.
+  const accountEmail =
+    user?.email && !isPlaceholderEmail(user.email) ? String(user.email).trim().toLowerCase() : '';
+  const replyEmail = accountEmail || String(input.email || '').trim().toLowerCase();
+  if (!replyEmail) {
+    throw ApiError.badRequest('EMAIL_REQUIRED', 'Enter an email address so we can reply');
+  }
   const row = await one(
     admin
       .from('support_tickets')
       .insert({
         user_id: user?.id || null,
         name: cleanText(input.name, 80) || user?.username || 'Player',
-        email: String(input.email).trim().toLowerCase(),
+        email: replyEmail,
         subject,
         category,
         message
@@ -33,14 +43,14 @@ async function create(user, input) {
 
 const PLAYER_TICKET_COLUMNS =
   'id, subject, category, status, message, resolution_note, created_at';
-const PLAYER_TICKET_LIST_COLUMNS = 'id, subject, category, status, message, created_at';
+const PLAYER_TICKET_LIST_COLUMNS = 'id, subject, category, status, created_at';
 
 function ticketSummary(ticket) {
   // The list renders a one-line subject; the full message belongs to the
   // detail request (a single thread), not to every row in the inbox.
   return {
     id: ticket.id,
-    subject: ticket.subject || String(ticket.message || '').split('\n')[0].slice(0, 90) || 'Support request',
+    subject: ticket.subject || 'Support request',
     category: ticket.category,
     status: ticket.status,
     created_at: ticket.created_at
@@ -140,7 +150,10 @@ async function replyMine(user, id, { message } = {}) {
 }
 
 async function notify(user, input) {
-  const email = input.email || user?.email;
+  const typedEmail = String(input.email || '').trim().toLowerCase();
+  const accountEmail =
+    user?.email && !isPlaceholderEmail(user.email) ? String(user.email).trim().toLowerCase() : '';
+  const email = typedEmail || accountEmail;
   const name = cleanText(input.name, 80) || user?.username || 'Player';
   if (!email) {
     throw ApiError.badRequest('EMAIL_REQUIRED', 'Enter an email address so we can notify you');

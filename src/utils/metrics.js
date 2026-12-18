@@ -7,6 +7,11 @@ const routes = new Map();
 const db = { count: 0, totalMs: 0, maxMs: 0, slow: 0 };
 const clientReports = [];
 
+// Bounded rolling history for the admin health chart. Kept in-process so it
+// costs nothing on the database and resets with a deploy.
+const MAX_SAMPLES = 60;
+const samples = [];
+
 function normalizePath(path) {
   return String(path || '/')
     .split('?')[0]
@@ -53,6 +58,10 @@ function recordClientReport(report) {
   clientReports.push({
     at: new Date().toISOString(),
     url: String(report.url || '').slice(0, 200),
+    referrer: String(report.referrer || '').slice(0, 500),
+    keyword: String(report.keyword || '').slice(0, 120),
+    userAgent: String(report.userAgent || '').slice(0, 300),
+    ip: String(report.ip || '').slice(0, 80),
     metrics: report.metrics || {},
     errors: Array.isArray(report.errors) ? report.errors.slice(0, 10) : [],
     failedRequests: Array.isArray(report.failedRequests) ? report.failedRequests.slice(0, 10) : []
@@ -76,6 +85,12 @@ function topRoutes(limit = 15) {
 function snapshot() {
   const mem = process.memoryUsage();
   const cpu = process.cpuUsage();
+  let totalRequests = 0;
+  let totalErrors = 0;
+  for (const entry of routes.values()) {
+    totalRequests += entry.count;
+    totalErrors += entry.errors;
+  }
   return {
     uptimeSeconds: Math.round(process.uptime()),
     memory: {
@@ -95,9 +110,37 @@ function snapshot() {
       slow: db.slow,
       slowQueries: db.slowQueries || []
     },
+    totalRequests,
+    totalErrors,
     routes: topRoutes(),
     clientReports
   };
 }
 
-module.exports = { recordRequest, recordDb, recordClientReport, snapshot };
+function recordSample({ cpuPercent, memoryPercent, dbLatencyMs, apiLatencyMs }) {
+  const last = samples[samples.length - 1];
+  const at = Date.now();
+  // One sample per minute is enough for a trend line; avoid piling up samples
+  // when the dashboard polls faster than that.
+  if (last && at - last.at < 55_000) return;
+  samples.push({
+    at,
+    cpuPercent: Math.round((Number(cpuPercent) || 0) * 10) / 10,
+    memoryPercent: Math.round((Number(memoryPercent) || 0) * 10) / 10,
+    dbLatencyMs: Math.round(Number(dbLatencyMs) || 0),
+    apiLatencyMs: Math.round(Number(apiLatencyMs) || 0)
+  });
+  if (samples.length > MAX_SAMPLES) samples.shift();
+}
+
+function series() {
+  return samples.map((sample) => ({
+    at: new Date(sample.at).toISOString(),
+    cpuPercent: sample.cpuPercent,
+    memoryPercent: sample.memoryPercent,
+    dbLatencyMs: sample.dbLatencyMs,
+    apiLatencyMs: sample.apiLatencyMs
+  }));
+}
+
+module.exports = { recordRequest, recordDb, recordClientReport, recordSample, series, snapshot };

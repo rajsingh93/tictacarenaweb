@@ -12,6 +12,7 @@ const { encrypt, decrypt, sha256, safeEqual } = require('../utils/secretBox');
 const totp = require('../utils/totp');
 const permissions = require('../config/permissions');
 const authService = require('./auth.service');
+const userService = require('./user.service');
 const audit = require('./audit.service');
 const loginGuard = require('../utils/loginGuard');
 
@@ -105,18 +106,24 @@ async function getAccess(user, { refresh = false } = {}) {
   }
 
   let row = null;
+  let readFailed = false;
   try {
     row = await securityRow(id);
   } catch (error) {
-
-    if (!user.is_admin) return null;
+    readFailed = true;
   }
 
+  // A failed security read is not "no row", so fail closed.
+  if (readFailed) return null;
+
+  // Access comes from the owner list or from the admin_security row only.
+  // The plain users.is_admin flag is not enough to grant a role.
   const owner = isOwnerEmail(user);
-  let role = null;
-  if (owner) role = 'super_admin';
-  else if (row?.is_active && permissions.isKnownRole(row.role)) role = row.role;
-  else if (!row && user.is_admin) role = 'super_admin';
+  const role = owner
+    ? 'super_admin'
+    : row?.is_active && permissions.isKnownRole(row.role)
+      ? row.role
+      : null;
 
   if (!role) {
     const value = null;
@@ -327,11 +334,13 @@ async function markCurrentSessionVerified(req, userId, { revokeOthers = false } 
   const token = sessionTokenFromRequest(req);
   if (!token) return;
   const hash = sha256(token);
-  await admin
+  const { data: verifiedRow } = await admin
     .from('admin_sessions')
     .update({ two_factor_verified: true })
     .eq('token_hash', hash)
-    .eq('user_id', userId);
+    .eq('user_id', userId)
+    .select(SESSION_COLUMNS)
+    .maybeSingle();
 
   if (revokeOthers) {
     await admin
@@ -342,10 +351,26 @@ async function markCurrentSessionVerified(req, userId, { revokeOthers = false } 
         revoke_reason: 'Two-factor authentication was enabled'
       })
       .eq('user_id', userId)
-      .neq('token_hash', hash)
+            .neq('token_hash', hash)
       .is('revoked_at', null);
   }
-  invalidateSession(token);
+
+  // Keep the cache entry, marked verified. Enabling 2FA turns on the 2FA gate
+  // at the same moment, so a missing or stale entry made the next request fail
+  // with ADMIN_2FA_REQUIRED (401) and the console signed the admin out before
+  // the recovery codes were shown.
+  if (verifiedRow) {
+    SESSION_CACHE.set(hash, {
+      active: !verifiedRow.revoked_at && new Date(verifiedRow.expires_at).getTime() > Date.now(),
+      user_id: verifiedRow.user_id,
+      two_factor_verified: true,
+      expires_at: new Date(verifiedRow.expires_at).getTime(),
+      checked: Date.now(),
+      session: verifiedRow
+    });
+  } else {
+    invalidateSession(token);
+  }
 }
 
 async function listSessions(userId, { limit = 30 } = {}) {
@@ -548,13 +573,15 @@ async function assessRisk({ user = null, email = '', req = null }) {
   return { level, reasons };
 }
 
-function publicAdminUser(user, access, security = null) {
+function publicAdminUser(user, access, security = null, equippedAvatar = null) {
   return {
     id: user.id,
     username: user.username,
     email: user.email,
     avatar_url: user.avatar_url,
     avatar_emoji: user.avatar_emoji,
+    equipped_avatar_url: equippedAvatar?.image_url || null,
+    equipped_avatar_emoji: equippedAvatar?.emoji || null,
     role: access.role,
     role_label: access.role_label,
     is_owner: access.is_owner,
@@ -611,7 +638,7 @@ async function issueLogin(user, req, access, security, { twoFactorVerified = tru
   return {
     verified: true,
     requires2fa: false,
-    user: publicAdminUser(user, access, security),
+    user: publicAdminUser(user, access, security, null),
     sessionToken: token,
     risk
   };
@@ -643,7 +670,8 @@ async function login({ email, password, req }) {
   }
 
   const user = await loadUserById(result.user.id);
-  if (user.is_banned) throw ApiError.forbidden('ACCOUNT_BANNED', 'This account has been banned');
+  // Admin sign-in follows the same ban gate as the player app.
+  require('./ban.service').assertNotBanned(user);
   const access = await getAccess(user, { refresh: true });
   if (!access) {
     await recordLoginEvent({
@@ -1055,26 +1083,29 @@ async function updateSecurity(actor, targetId, patch = {}, req) {
   return { message: 'Security policy updated', security: surfaceSecurity(updated) };
 }
 
+const ADMIN_LIST_COLUMNS = 'id, username, email, avatar_url, avatar_emoji';
+
 async function listAdmins() {
   const rows = await many(
     admin
       .from('admin_security')
       .select(SECURITY_COLUMNS)
-      .order('created_at', { ascending: true }),
+      .order('created_at', { ascending: true })
+      .limit(500),
     'Could not load administrators'
   );
   const ids = rows.map((row) => row.user_id);
   let users = [];
   if (ids.length) {
     users = await many(
-      admin.from('users').select(PUBLIC_ADMIN_USER_COLUMNS).in('id', ids),
+      admin.from('users').select(ADMIN_LIST_COLUMNS).in('id', ids),
       'Could not load administrator accounts'
     );
   }
 
   if (env.adminEmails.length) {
     const owners = await many(
-      admin.from('users').select(PUBLIC_ADMIN_USER_COLUMNS).in('email', env.adminEmails),
+      admin.from('users').select(ADMIN_LIST_COLUMNS).in('email', env.adminEmails),
       'Could not load owner accounts'
     ).catch(() => []);
     const known = new Set(users.map((user) => user.id));
@@ -1083,25 +1114,213 @@ async function listAdmins() {
     });
   }
 
-  const userMap = new Map(users.map((user) => [String(user.id), user]));
   const byUser = new Map(rows.map((row) => [String(row.user_id), row]));
   return users.map((user) => {
     const row = byUser.get(String(user.id));
     const owner = isOwnerEmail(user);
     const active = owner || Boolean(row?.is_active);
     const role = owner ? 'super_admin' : active ? row?.role || 'player' : 'player';
-    const effective = active ? permissions.effectivePermissions(role, row?.permissions || {}) : [];
     return {
-      ...user,
+      id: user.id,
+      username: user.username,
+      email: user.email,
+      avatar_url: user.avatar_url,
+      avatar_emoji: user.avatar_emoji,
       is_owner: owner,
       role,
       role_label: permissions.ROLES[role]?.label || (role === 'player' ? 'Player' : role),
       is_active: active,
-      permissions: effective,
       overrides: row?.permissions || {},
       security: surfaceSecurity(row)
     };
   });
+}
+
+async function staffSessionsSummary(userIds) {
+  const ids = userIds.filter(Boolean);
+  if (!ids.length) return new Map();
+  const rows = await many(
+    admin
+      .from('admin_sessions')
+      .select('user_id, expires_at, revoked_at')
+      .in('user_id', ids)
+      .is('revoked_at', null)
+      .gt('expires_at', new Date().toISOString()),
+    'Could not load staff sessions'
+  ).catch(() => []);
+  const counts = new Map();
+  rows.forEach((row) => counts.set(String(row.user_id), (counts.get(String(row.user_id)) || 0) + 1));
+  return counts;
+}
+
+// Staff directory for the super admin console: every administrator identity
+// with its 2FA policy and live session count. Read access is staff.view;
+// changes go through updateStaff/revokeStaffSessions (staff.manage).
+function isSuperAdmin(actor) {
+  return actor?.role === 'super_admin';
+}
+
+async function staffDirectory(actor) {
+  if (!isSuperAdmin(actor) || !hasPermission(actor, 'staff.view')) {
+    throw ApiError.forbidden('ADMIN_PERMISSION_REQUIRED', 'You cannot view the staff directory');
+  }
+  // listAdmins() also returns switched-off rows: a demoted player keeps an
+  // inactive admin_security row that grants no access. Staff means current
+  // staff only, so drop every row that has no access.
+  const admins = (await listAdmins()).filter((entry) => entry.is_active);
+  const counts = await staffSessionsSummary(admins.map((entry) => entry.id));
+  const rows = admins.map((entry) => ({
+    ...entry,
+    active_sessions: counts.get(String(entry.id)) || 0,
+    manage_policy: canManageStaffPolicy(actor, entry)
+  }));
+  return {
+    staff: rows,
+    is_owner: Boolean(actor.is_owner),
+    totals: {
+      total: rows.length,
+      with_2fa: rows.filter((entry) => entry.security?.totp_enabled).length,
+      requiring_2fa: rows.filter((entry) => entry.security?.require_2fa).length,
+      active_sessions: rows.reduce((sum, entry) => sum + entry.active_sessions, 0)
+    },
+    catalog: {
+      roles: permissions.ROLES,
+      permissions: permissions.PERMISSIONS,
+      role_permissions: Object.fromEntries(
+        Object.keys(permissions.ROLES).map((role) => [role, [...permissions.rolePermissions(role)]])
+      )
+    },
+    generatedAt: new Date().toISOString()
+  };
+}
+
+function canManageStaffPolicy(actor, target) {
+  if (!isSuperAdmin(actor) || !hasPermission(actor, 'staff.manage')) return false;
+  if (String(target.id) === String(actor.user_id)) return true;
+  // Only the owner may change the 2FA policy of another owner or super admin.
+  if (target.is_owner) return Boolean(actor.is_owner);
+  if (target.role === 'super_admin') return Boolean(actor.is_owner);
+  return true;
+}
+
+async function staffTarget(userId, actor) {
+  // Only current staff can be changed. A switched-off row is a former member.
+  const rows = (await listAdmins()).filter((entry) => entry.is_active);
+  const target = rows.find((entry) => String(entry.id) === String(userId));
+  if (!target) throw ApiError.notFound('ADMIN_NOT_FOUND', 'That account is not staff');
+  if (!canManageStaffPolicy(actor, target)) {
+    throw ApiError.forbidden('OWNER_PROTECTED', 'Only the owner can change this staff account');
+  }
+  return target;
+}
+
+async function updateStaff(actor, userId, patch = {}, req) {
+  if (!isSuperAdmin(actor) || !hasPermission(actor, 'staff.manage')) {
+    throw ApiError.forbidden('ADMIN_PERMISSION_REQUIRED', 'You cannot manage staff');
+  }
+  const target = await staffTarget(userId, actor);
+  if (patch.require_2fa === false && target.security?.totp_enabled) {
+    // Turning the requirement off does not remove an enabled authenticator.
+    // The member keeps their own 2FA until they disable it themselves.
+  }
+  const result = await updateSecurity(actor, target.id, patch, req);
+  const refreshed = await staffTarget(target.id, actor);
+  return {
+    ...result,
+    staff: {
+      ...refreshed,
+      active_sessions: (await staffSessionsSummary([refreshed.id])).get(String(refreshed.id)) || 0,
+      manage_policy: canManageStaffPolicy(actor, refreshed)
+    }
+  };
+}
+
+async function revokeStaffSessions(actor, userId, req) {
+  if (!isSuperAdmin(actor) || !hasPermission(actor, 'staff.manage')) {
+    throw ApiError.forbidden('ADMIN_PERMISSION_REQUIRED', 'You cannot manage staff');
+  }
+  const target = await staffTarget(userId, actor);
+  const includeCurrent = String(target.id) === String(actor.user_id);
+  const result = await revokeAllSessions(actor, target.id, req, { includeCurrent });
+  return { ...result, staff_id: target.id, include_current: includeCurrent };
+}
+
+// Former staff: accounts that hold a switched-off admin_security row, plus the
+// role they had. Role history comes from the audit trail (security.role.*),
+// so no extra table is needed.
+async function staffHistory(actor, { page = 1, q = '' } = {}) {
+  if (!isSuperAdmin(actor) || !hasPermission(actor, 'staff.view')) {
+    throw ApiError.forbidden('ADMIN_PERMISSION_REQUIRED', 'You cannot view staff history');
+  }
+  const all = await listAdmins();
+  const inactive = all.filter((entry) => !entry.is_active);
+
+  const roleEvents = await many(
+    admin
+      .from('admin_activity')
+      .select('id, admin_id, admin_username, action, target_id, details, created_at')
+      .in('action', ['security.role.assign', 'security.role.revoke'])
+      .order('created_at', { ascending: false })
+      .limit(500),
+    'Could not load role history'
+  ).catch(() => []);
+
+  // Latest role change per target user, so each former member shows the role
+  // they held when they left.
+  const lastChange = new Map();
+  roleEvents.forEach((event) => {
+    if (!event.target_id) return;
+    if (!lastChange.has(String(event.target_id))) lastChange.set(String(event.target_id), event);
+  });
+
+  const search = String(q || '').trim().toLowerCase();
+  const rows = inactive
+    .filter((entry) => !search || `${entry.username} ${entry.email}`.toLowerCase().includes(search))
+    .map((entry) => {
+      const change = lastChange.get(String(entry.id)) || null;
+      const details = change?.details || {};
+      return {
+        id: entry.id,
+        username: entry.username,
+        email: entry.email,
+        avatar_url: entry.avatar_url,
+        avatar_emoji: entry.avatar_emoji,
+        role: details.previous_role || entry.role || 'player',
+        role_label:
+          permissions.ROLES[details.previous_role || entry.role]?.label ||
+          (details.previous_role || entry.role || 'player'),
+        removed_at: change?.created_at || null,
+        removed_by: change?.admin_username || null,
+        removed_reason: change?.action || null,
+        last_2fa_at: entry.security?.last_2fa_at || null
+      };
+    });
+
+  const size = Math.min(Math.max(Number(page) || 1, 1), 200);
+  return {
+    rows: rows.slice(0, 200),
+    total: rows.length,
+    page: size,
+    limit: 200
+  };
+}
+
+// Recent staff events for the staff screen: role changes, 2FA policy edits and
+// bulk session revokes.
+async function staffActivity(actor, { limit = 40 } = {}) {
+  if (!isSuperAdmin(actor) || !hasPermission(actor, 'staff.view')) {
+    throw ApiError.forbidden('ADMIN_PERMISSION_REQUIRED', 'You cannot view staff activity');
+  }
+  const data = await audit.list({ page: 1, limit: Math.min(Math.max(Number(limit) || 40, 1), 200) }).catch(() => null);
+  const wanted = new Set([
+    'security.role.assign',
+    'security.role.revoke',
+    'security.policy.update',
+    'security.sessions.revoke_all',
+    'security.2fa.enable'
+  ]);
+  const activities = (data?.activities || []).filter((entry) => wanted.has(entry.action)).slice(0, 40);
+  return { activities, generatedAt: new Date().toISOString() };
 }
 
 async function securityOverview(targetUserId, req) {
@@ -1142,13 +1361,25 @@ async function securityOverview(targetUserId, req) {
   };
 }
 
-function mePayload(req) {
+async function mePayload(req) {
   const access = req.adminAccess;
-  const legacy = permissions.legacyPermissions(access.permissions);
+  // Reuse the player-side equipped-items read (already 30s-cached) so the
+  // header shows the avatar the admin has equipped in their profile.
+  let equippedAvatar = null;
+  try {
+    const equipped = await userService.equippedFor(req.user.id);
+    equippedAvatar = (equipped || []).find((item) => item.type === 'avatar') || null;
+  } catch (_) {
+    equippedAvatar = null;
+  }
+  const publicUser = publicAdminUser(req.user, access, access.security, equippedAvatar);
+  // Effective permissions are already returned below; do not repeat the list
+  // or the legacy map inside the user object.
+  delete publicUser.permissions;
+  delete publicUser.legacy_permissions;
   return {
     user: {
-      ...publicAdminUser(req.user, access, access.security),
-
+      ...publicUser,
       role: access.role,
       admin_role: access.role,
       role_label: access.role_label
@@ -1156,8 +1387,6 @@ function mePayload(req) {
     role: access.role,
     role_label: access.role_label,
     is_owner: access.is_owner,
-    permissions: legacy,
-    legacy_permissions: legacy,
     effective_permissions: access.permissions,
     security: access.security,
     session: req.adminSession
@@ -1172,7 +1401,10 @@ function mePayload(req) {
       : null,
     catalog: {
       roles: permissions.ROLES,
-      permissions: permissions.PERMISSIONS
+      permissions: permissions.PERMISSIONS,
+      role_permissions: Object.fromEntries(
+        Object.keys(permissions.ROLES).map((role) => [role, [...permissions.rolePermissions(role)]])
+      )
     }
   };
 }
@@ -1203,6 +1435,11 @@ module.exports = {
   listAdmins,
   securityOverview,
   securityRow,
+  staffDirectory,
+  staffHistory,
+  staffActivity,
+  updateStaff,
+  revokeStaffSessions,
   mePayload,
   hasPermission,
   requestIp,

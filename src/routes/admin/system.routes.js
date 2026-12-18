@@ -13,6 +13,7 @@ const can = adminSecurity.requirePermission;
 router.get('/system', can('system.view'), asyncHandler(controller.health));
 router.get('/system/metrics', can('system.view'), asyncHandler(controller.metricsSnapshot));
 router.get('/system/errors', can('system.view'), asyncHandler(controller.errors));
+router.get('/system/errors/:id', numericParam('id'), can('system.view'), asyncHandler(controller.errorDetail));
 router.patch('/system/errors/:id', numericParam('id'), can('system.manage'), asyncHandler(controller.resolveError));
 router.get('/system/performance', can('system.view'), asyncHandler(controller.performance));
 router.get('/system/flags', can('system.view'), asyncHandler(controller.flags));

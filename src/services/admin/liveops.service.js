@@ -177,7 +177,7 @@ async function liveOperations(req) {
         .select('sender_id, receiver_id, is_read, created_at')
         .gte('created_at', window24h)
         .order('created_at', { ascending: false })
-        .limit(1000),
+        .limit(300),
       'Could not load private chat metadata'
     ).catch(() => [])
   ]);

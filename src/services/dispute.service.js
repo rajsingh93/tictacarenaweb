@@ -11,6 +11,24 @@ const MATCH_COLUMNS = 'id, mode, result, winner_id, player1_id, player2_id, crea
 const DISPUTE_COLUMNS =
   'id, match_id, reason, details, evidence_url, status, resolution, created_at';
 
+function sanitizeEvidenceUrl(raw) {
+  const cleaned = cleanText(raw, 500);
+  if (!cleaned) return null;
+  if (/[\u0000-\u001F\u007F\s]/.test(cleaned)) {
+    throw ApiError.badRequest('INVALID_EVIDENCE_URL', 'Evidence URL must be a valid web address');
+  }
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch (_) {
+    throw ApiError.badRequest('INVALID_EVIDENCE_URL', 'Evidence URL must be a valid web address');
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname || parsed.username || parsed.password) {
+    throw ApiError.badRequest('INVALID_EVIDENCE_URL', 'Evidence URL must use http or https without credentials');
+  }
+  return parsed.toString();
+}
+
 function parseMatchId(value) {
   const id = Number(value);
   if (!Number.isInteger(id) || id <= 0) {
@@ -104,7 +122,7 @@ async function createForMatch(user, matchIdValue, input = {}) {
     throw ApiError.badRequest('INVALID_REASON', 'Tell us what happened');
   }
   const details = cleanMultiline(input.details, 2000);
-  const evidenceUrl = cleanText(input.evidenceUrl, 500) || null;
+  const evidenceUrl = sanitizeEvidenceUrl(input.evidenceUrl);
 
   const dispute = await one(
     admin

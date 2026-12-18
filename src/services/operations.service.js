@@ -300,7 +300,10 @@ async function listTournamentsForPlayer(user) {
   }
   const { data, error } = await admin
     .from('tournaments')
-    .select('id, name, description, format, status, starts_at, max_players, entry_fee, prize_pool, bracket, tournament_entries(count)')
+    .select(
+      'id, name, description, format, status, starts_at, max_players, entry_fee, prize_pool, ' +
+        'has_bracket:bracket->rounds->0->>round, champion_id:bracket->champion->id, tournament_entries(count)'
+    )
     .in('status', ['open', 'live', 'completed'])
     .order('starts_at', { ascending: true, nullsFirst: false })
     .limit(50);
@@ -339,7 +342,8 @@ async function listTournamentsForPlayer(user) {
       entry_fee: Number(row.entry_fee) || 0,
       prize_pool: Number(row.prize_pool) || 0,
       entry_count: Number(row.tournament_entries?.[0]?.count || 0),
-      has_bracket: Array.isArray(row.bracket?.rounds) && row.bracket.rounds.length > 0,
+      has_bracket: row.has_bracket != null,
+      winner_id: row.champion_id ?? null,
       joined: joined.has(String(row.id))
     })),
     setupRequired: false

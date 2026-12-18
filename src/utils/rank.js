@@ -30,10 +30,6 @@ function setRankTiers(ranks) {
   activeTiers = normalizeRankTiers(ranks);
 }
 
-function getActiveTiers() {
-  return activeTiers.map((tier) => ({ ...tier }));
-}
-
 function tierKey(title) {
   return String(title || 'bronze').toLowerCase().replace(/[^a-z]/g, '') || 'bronze';
 }
@@ -100,6 +96,5 @@ module.exports = {
   rankDivisionForScore,
   rankDetailsForScore,
   normalizeRankTiers,
-  setRankTiers,
-  getActiveTiers
+  setRankTiers
 };

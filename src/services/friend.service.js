@@ -2,7 +2,7 @@
 
 const { admin, one, many, rpc } = require('../utils/db');
 const { ApiError } = require('../utils/ApiError');
-const { cleanText, escapeLike } = require('../utils/sanitize');
+const { cleanText, escapeLike, usernameSearchTerm } = require('../utils/sanitize');
 const { FRIEND_COLUMNS, friendCard } = require('../utils/mappers');
 
 const FRIEND_LIST_LIMIT = 100;
@@ -24,11 +24,25 @@ async function relationship(userId, otherId) {
 
 async function loadUsers(ids) {
   if (!ids.length) return [];
-  const rows = await many(
-    admin.from('users').select(FRIEND_COLUMNS).in('id', ids),
-    'Could not load players'
+  const [rows, settingsRows] = await Promise.all([
+    many(admin.from('users').select(FRIEND_COLUMNS).in('id', ids), 'Could not load players'),
+    many(
+      admin.from('user_settings').select('user_id, profile_visibility').in('user_id', ids),
+      'Could not load player visibility'
+    ).catch(() => [])
+  ]);
+  const hiddenPresence = new Set(
+    settingsRows
+      .filter((s) => s.profile_visibility === 'Private')
+      .map((s) => String(s.user_id))
   );
-  return rows.map(friendCard);
+  return rows.map((row) => {
+    const card = friendCard(row);
+    if (hiddenPresence.has(String(row.id))) {
+      return { ...card, is_online: false, last_seen: null, last_login_date: null };
+    }
+    return card;
+  });
 }
 
 async function listFriends(user, { limit = FRIEND_LIST_LIMIT } = {}) {
@@ -131,7 +145,7 @@ async function targetById(playerId) {
     throw ApiError.badRequest('INVALID_USER', 'Invalid player');
   }
   const target = await one(
-    admin.from('users').select('id, username, is_bot').eq('id', id).maybeSingle(),
+    admin.from('users').select('id, username, is_bot, is_banned, banned_until').eq('id', id).maybeSingle(),
     'Could not find that player'
   );
   if (!target) throw ApiError.notFound('USER_NOT_FOUND', 'Player not found');
@@ -139,11 +153,11 @@ async function targetById(playerId) {
 }
 
 async function targetByUsername(username) {
-  const clean = cleanText(username, 24);
+  const clean = usernameSearchTerm(username, 24);
   if (!clean) throw ApiError.badRequest('INVALID_USERNAME', 'Enter a username');
 
   const rows = await many(
-    admin.from('users').select('id, username, is_bot').ilike('username', escapeLike(clean)).limit(20),
+    admin.from('users').select('id, username, is_bot, is_banned, banned_until').ilike('username', escapeLike(clean)).limit(20),
     'Could not find that player'
   );
   const target = rows.find(
@@ -158,6 +172,20 @@ async function sendRequest(user, target) {
     throw ApiError.badRequest('CANNOT_ADD_SELF', 'You cannot add yourself');
   }
   if (target.is_bot) throw ApiError.badRequest('CANNOT_ADD_BOT', 'You cannot add a training bot');
+
+  // Friend requests are closed while the target account is banned.
+  const targetBan = target.is_banned !== undefined
+    ? target
+    : await one(
+        admin.from('users').select('is_banned, banned_until').eq('id', target.id).maybeSingle(),
+        'Could not load that player'
+      );
+  if (
+    targetBan?.is_banned &&
+    (!targetBan.banned_until || new Date(targetBan.banned_until).getTime() > Date.now())
+  ) {
+    throw ApiError.forbidden('RECIPIENT_BANNED', 'This account is not available.');
+  }
 
   const result = await rpc(
     'friend_send_request',
@@ -342,6 +370,7 @@ module.exports = {
   declineRequest,
   blockUser,
   unblockUser,
+  relationship,
   areFriends,
   isBlocked,
   getRelationshipStatus,

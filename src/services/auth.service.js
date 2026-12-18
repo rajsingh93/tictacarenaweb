@@ -4,7 +4,7 @@ const { createClient } = require('@supabase/supabase-js');
 const env = require('../config/env');
 const { admin, authClient } = require('../config/supabase');
 const { ApiError } = require('../utils/ApiError');
-const { sign, verify, signSession, signSignupToken, verifySignupToken } = require('../utils/jwt');
+const { sign, verify, signSession, signSupportToken, signSignupToken, verifySignupToken } = require('../utils/jwt');
 const {
   isSecureRequest,
   cookieOptions,
@@ -16,7 +16,10 @@ const { getAuthUserById, findAuthUserByEmail, providersForAuthUser } = require('
 const { cleanText } = require('../utils/sanitize');
 const { sessionUser } = require('../utils/mappers');
 const { originAllowed } = require('../utils/origin');
+const banService = require('./ban.service');
 
+const SUPPORT_COOKIE = 'tta_support';
+const SUPPORT_MAX_AGE = 2 * 60 * 60 * 1000;
 const OAUTH_COOKIE = 'tta_oauth_verifier';
 const OAUTH_ORIGIN_COOKIE = 'tta_oauth_origin';
 const OAUTH_ORIGIN_MAX_AGE = 10 * 60 * 1000;
@@ -24,7 +27,7 @@ const GUEST_LINK_COOKIE = 'tta_guest_link';
 const GUEST_LINK_PURPOSE = 'guest_link';
 const GUEST_UPGRADE_MAX_AGE = 24 * 60 * 60 * 1000;
 const USER_AUTH_COLUMNS =
-  'id, auth_user_id, username, email, is_admin, is_verified, email_verified, is_anonymous, guest_upgrade_email, guest_upgrade_username, guest_upgraded_at, is_banned, ban_reason, banned_until, level, xp, xp_to_next, score, rank_title, wins, losses, draws, coins, bio, avatar_url, avatar_emoji, is_online, last_seen, last_login_date, login_streak, session_invalid_before, created_at';
+  'id, auth_user_id, username, email, is_admin, is_verified, email_verified, is_anonymous, guest_upgrade_email, guest_upgrade_username, guest_upgraded_at, is_banned, ban_reason, banned_until, last_admin_action_at, level, xp, xp_to_next, score, rank_title, wins, losses, draws, coins, bio, avatar_url, avatar_emoji, is_online, last_seen, last_login_date, login_streak, session_invalid_before, created_at';
 const INTENT_COLUMNS =
   'id, auth_user_id, email, username, return_to, expires_at, created_at, last_verification_sent_at, verification_used_at';
 const RESEND_COOLDOWN_MS = 60 * 1000;
@@ -479,6 +482,22 @@ async function createGuestProfile(authUser) {
 }
 
 async function startGuest(req, res) {
+  // `optionalAuth` hides a rejected session, so a banned guest could otherwise
+  // receive a fresh anonymous account just by reloading the site. Check the
+  // presented token first and keep the ban in force.
+  const presentedToken = require('../middleware/auth').sessionTokenFromRequest(req);
+  if (presentedToken) {
+    const status = await banStatusFor(presentedToken);
+    if (status.banned) {
+      throw new ApiError(
+        403,
+        'ACCOUNT_BANNED',
+        'This account is banned and cannot start a new session.',
+        { ban: { ...status.ban, username: status.username || null } }
+      );
+    }
+  }
+
   // An existing session (guest or permanent) is reused, never duplicated.
   if (req.user) {
     return {
@@ -1090,20 +1109,51 @@ async function guestGoogleCallback(req, res) {
 
 async function assertAccountActive(user) {
   if (!user?.is_banned) return user;
-  const until = user.banned_until ? new Date(user.banned_until).getTime() : null;
-  if (until && until <= Date.now()) {
-    const { data } = await admin
-      .from('users')
-      .update({ is_banned: false, banned_until: null, ban_reason: null })
-      .eq('id', user.id)
-      .select(USER_AUTH_COLUMNS)
-      .maybeSingle();
-    return data || { ...user, is_banned: false, banned_until: null, ban_reason: null };
+  const cleared = await banService.clearExpiredBan(user);
+  banService.assertNotBanned(cleared);
+  return cleared;
+}
+
+/**
+ * Ban status for the dedicated ban screen. It reads the session token without
+ * enforcing the ban, so a blocked player can see the reason and watch for an
+ * unban or a temporary ban expiry. No other account data is returned.
+ */
+async function banStatusFor(token) {
+  if (!token) return { authenticated: false, banned: false };
+  let payload = null;
+  try {
+    payload = verify(String(token));
+  } catch (_) {
+    return { authenticated: false, banned: false };
   }
-  throw ApiError.forbidden(
-    'ACCOUNT_BANNED',
-    user.ban_reason ? `This account has been banned: ${user.ban_reason}` : 'This account has been banned'
-  );
+  if (!payload || payload.purpose !== 'session') return { authenticated: false, banned: false };
+
+  const userId = Number(payload.sub);
+  if (!Number.isInteger(userId) || userId <= 0) return { authenticated: false, banned: false };
+
+  const { data } = await admin
+    .from('users')
+    .select(banService.BAN_COLUMNS)
+    .eq('id', userId)
+    .maybeSingle();
+  if (!data) return { authenticated: false, banned: false };
+
+  if (banService.banInfo(data)) {
+    return {
+      authenticated: true,
+      banned: true,
+      username: data.username,
+      ban: banService.banInfo(data)
+    };
+  }
+
+  const cleared = await banService.clearExpiredBan(data);
+  if (data.is_banned && !banService.banInfo(cleared)) {
+    require('../middleware/auth').invalidateUserCache(data.id);
+    return { authenticated: true, banned: false, restored: true, username: data.username };
+  }
+  return { authenticated: true, banned: false, username: data.username };
 }
 
 async function touchLogin(user) {
@@ -1495,7 +1545,16 @@ async function login({ email, password, switchGuest }, currentUser, req, res) {
       username: user.username || authUser.user_metadata?.username || ''
     });
   }
-  await assertAccountActive(user);
+  try {
+    await assertAccountActive(user);
+  } catch (error) {
+    // Blocked before a session exists. A short support-only cookie lets the
+    // ban screen open the player's existing support conversation.
+    if (error?.code === 'ACCOUNT_BANNED') {
+      setNamedCookie(res, SUPPORT_COOKIE, signSupportToken(user), SUPPORT_MAX_AGE, req);
+    }
+    throw error;
+  }
   await require('./restriction.service').assertAllowed(user.id, 'login');
 
   // Switching from a guest session is explicit. The guest row and its data
@@ -1689,12 +1748,23 @@ async function googleCallback(req, res) {
   if (error || !data?.user) return fail(error?.message || 'code exchange returned no user');
 
   let loggedIn;
+  let user;
   try {
-    const user = await ensurePublicUser(data.user, data.user.user_metadata?.full_name);
+    user = await ensurePublicUser(data.user, data.user.user_metadata?.full_name);
     await assertAccountActive(user);
     await require('./restriction.service').assertAllowed(user.id, 'login');
     loggedIn = await touchLogin(user);
   } catch (exchangeError) {
+    if (exchangeError?.code === 'ACCOUNT_BANNED') {
+      setNamedCookie(res, SUPPORT_COOKIE, signSupportToken(user), SUPPORT_MAX_AGE, req);
+      const ban = exchangeError.details?.ban || {};
+      const params = new URLSearchParams();
+      if (exchangeError.details?.ban?.username) params.set('u', exchangeError.details.ban.username);
+      if (ban.reason) params.set('reason', ban.reason);
+      if (ban.banned_until) params.set('until', ban.banned_until);
+      if (ban.permanent) params.set('permanent', '1');
+      return { ok: false, redirectTo: `${startedFrom}/pages/banned.html?${params.toString()}` };
+    }
     return fail(`profile provisioning failed: ${exchangeError?.message || exchangeError}`);
   }
 
@@ -1708,15 +1778,37 @@ async function googleCallback(req, res) {
   };
 }
 
-async function me(user) {
+async function meMeta(user) {
   const authUser = await getAuthUserById(user.auth_user_id);
   const { applyAccessContext } = require('../middleware/auth');
+  const enriched = applyAccessContext({ ...user });
+  return {
+    linkedProviders: authUser ? providersForAuthUser(authUser) : [],
+    guest: guestState(enriched)
+  };
+}
+
+async function me(user) {
+  const { applyAccessContext } = require('../middleware/auth');
+  const authUser = await getAuthUserById(user.auth_user_id);
   const enriched = applyAccessContext({ ...user });
   return {
     user: sessionUser(enriched),
     linkedProviders: authUser ? providersForAuthUser(authUser) : [],
     guest: guestState(enriched)
   };
+}
+
+/** Revoke every outstanding session JWT for this account (logout). */
+async function revokeSessions(userId) {
+  const { data } = await admin
+    .from('users')
+    .update({ session_invalid_before: sessionEpoch() })
+    .eq('id', userId)
+    .select('id');
+  if (Array.isArray(data) && data.length) {
+    require('../middleware/auth').invalidateUserCache(userId);
+  }
 }
 
 async function changePassword(user, { currentPassword, newPassword }) {
@@ -1773,6 +1865,7 @@ async function deleteAccount(user, { password, confirm } = {}) {
 
 module.exports = {
   signup,
+  banStatusFor,
   verificationStatus,
   resendVerification,
   login,
@@ -1781,6 +1874,8 @@ module.exports = {
   googleStart,
   googleCallback,
   me,
+  meMeta,
+  revokeSessions,
   changePassword,
   deleteAccount,
   startGuest,

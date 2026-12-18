@@ -7,7 +7,7 @@ const SESSION_USER_COLUMNS =
 // XP progress is private: public profiles only expose the level reached. The
 // own account still gets xp/xp_to_next from SESSION_USER_COLUMNS.
 const PUBLIC_USER_COLUMNS =
-  'id, username, avatar_url, avatar_emoji, bio, level, wins, losses, draws, score, rank_title, is_admin, is_verified, is_online, last_seen, created_at';
+  'id, username, avatar_url, avatar_emoji, bio, level, wins, losses, draws, score, rank_title, is_admin, is_verified, is_online, last_seen, created_at, is_banned, ban_reason, banned_until, last_admin_action_at';
 const FRIEND_COLUMNS = 'id, username, avatar_url, avatar_emoji, level, score, rank_title, is_online, last_seen, last_login_date';
 const SEARCH_COLUMNS = 'id, username, avatar_url, avatar_emoji, level, score, rank_title';
 const CHAT_FRIEND_COLUMNS = 'id, username, avatar_url, avatar_emoji, is_online, last_seen';
@@ -74,6 +74,69 @@ function sessionUser(user) {
   };
 }
 
+// Minimal identity used by the public shell/session probe. It carries only
+// what the navigation, guest banner and rank widgets render, never email,
+// bio, match stats, login metadata or permissions.
+function minimalSessionUser(user) {
+  if (!user) return null;
+  const anonymous = Boolean(user.is_anonymous);
+  const verifiedEmail = !anonymous && Boolean(user.email_verified);
+  const adminFlag = verifiedEmail && Boolean(user.is_admin);
+  return {
+    id: user.id,
+    username: user.username,
+    avatar_url: user.avatar_url,
+    avatar_emoji: user.avatar_emoji,
+    level: user.level,
+    xp: user.xp,
+    xp_to_next: user.xp_to_next,
+    coins: user.coins,
+    score: Number(user.score) || 0,
+    rank_title: rankTitleForScore(user.score, user.rank_title),
+    rank: rankDetailsForScore(user.score, user.rank_title),
+    is_admin: adminFlag,
+    is_anonymous: anonymous,
+    guest: anonymous,
+    ...(anonymous ? {
+      guest_upgrade_email: user.guest_upgrade_email || null,
+      guest_upgrade_username: user.guest_upgrade_username || null
+    } : {})
+  };
+}
+
+// Dashboard payload subset: the page renders profile stats, rank progress,
+// unread dots and vault totals; everything else is fetched by its own page.
+function dashboardUser(user) {
+  if (!user) return null;
+  const anonymous = Boolean(user.is_anonymous);
+  const verifiedEmail = !anonymous && Boolean(user.email_verified);
+  const adminFlag = verifiedEmail && Boolean(user.is_admin);
+  return {
+    id: user.id,
+    username: user.username,
+    avatar_url: user.avatar_url,
+    avatar_emoji: user.avatar_emoji,
+    level: user.level,
+    xp: user.xp,
+    xp_to_next: user.xp_to_next,
+    coins: user.coins,
+    wins: user.wins,
+    losses: user.losses,
+    draws: user.draws,
+    score: Number(user.score) || 0,
+    rank_title: rankTitleForScore(user.score, user.rank_title),
+    rank: rankDetailsForScore(user.score, user.rank_title),
+    global_rank: user.global_rank ?? null,
+    is_admin: adminFlag,
+    is_anonymous: anonymous,
+    guest: anonymous,
+    friend_count: Number(user.friend_count || 0),
+    unread_notifications: Number(user.unread_notifications || 0),
+    unread_messages: Number(user.unread_messages || 0),
+    unclaimed_rewards: Number(user.unclaimed_rewards || 0)
+  };
+}
+
 function publicPlayer(user, { includeCoins = false } = {}) {
   if (!user) return null;
   const player = {
@@ -109,8 +172,7 @@ function friendCard(user) {
     avatar_emoji: user.avatar_emoji,
     level: user.level,
     score: Number(user.score) || 0,
-    rank_title: rankTitleForScore(user.score, user.rank_title),
-    rank: rankDetailsForScore(user.score, user.rank_title),
+    rank: compactRank(user.score, user.rank_title),
     is_online: Boolean(user.is_online),
     last_seen: user.last_seen,
     last_login_date: user.last_login_date
@@ -126,8 +188,7 @@ function searchCard(user) {
     avatar_emoji: user.avatar_emoji,
     level: user.level,
     score: Number(user.score) || 0,
-    rank_title: rankTitleForScore(user.score, user.rank_title),
-    rank: rankDetailsForScore(user.score, user.rank_title)
+    rank: compactRank(user.score, user.rank_title)
   };
 }
 
@@ -143,8 +204,20 @@ function chatFriend(user) {
   };
 }
 
+// Ladder cards render only the crest and division label, so the progress
+// counters of the full rank object are not needed for every row.
+function compactRank(score, fallback) {
+  const info = rankDetailsForScore(score, fallback);
+  return {
+    tier: info.tier,
+    title: info.title,
+    division: info.division,
+    displayName: info.displayName
+  };
+}
+
 function ladderEntry(player) {
-  const ratingScore = Number(player.rating_score ?? player.rating ?? player.score) || 0;
+  const ratingScore = Number(player.rating_score ?? player.score) || 0;
   return {
     globalRank: player.globalRank ?? player.rank ?? null,
     id: player.id,
@@ -152,14 +225,11 @@ function ladderEntry(player) {
     avatar_url: player.avatar_url,
     avatar_emoji: player.avatar_emoji,
     level: player.level,
-    rank_title: rankTitleForScore(ratingScore, player.rank_title),
-    rank: rankDetailsForScore(ratingScore, player.rank_title),
-    rating: ratingScore,
+    rank: compactRank(ratingScore, player.rank_title),
     wins: player.wins,
     losses: player.losses,
     draws: player.draws,
-    score: Number(player.score) || 0,
-    is_online: Boolean(player.is_online)
+    score: Number(player.score) || 0
   };
 }
 
@@ -172,36 +242,36 @@ function ladderSelf(user) {
     avatar_url: user.avatar_url,
     avatar_emoji: user.avatar_emoji,
     level: Number(user.level) || 1,
-    rank_title: rankTitleForScore(ratingScore, user.rank_title),
-    rank: rankDetailsForScore(ratingScore, user.rank_title),
+    rank: compactRank(ratingScore, user.rank_title),
     wins: Number(user.wins) || 0,
     losses: Number(user.losses) || 0,
     draws: Number(user.draws) || 0,
     score: Number(user.score) || 0,
     rating_score: ratingScore,
-    period_score: user.period_score !== undefined ? Number(user.period_score) || 0 : null,
-    is_online: Boolean(user.is_online)
+    period_score: user.period_score !== undefined ? Number(user.period_score) || 0 : null
   };
 }
 
-function matchSummary(match, viewerId) {
+function matchSummary(match, viewerId, { slim = false } = {}) {
   const isP1 = String(match.player1_id) === String(viewerId);
   const opponent = isP1 ? match.player2 : match.player1;
   const myResult =
     match.result === 'draw' ? 'draw' : String(match.winner_id) === String(viewerId) ? 'win' : 'loss';
-  return {
+  const view = {
     id: match.id,
     mode: match.mode,
     my_result: myResult,
-    opponent_id: opponent?.id ?? null,
-    opponent_name: opponent?.username || 'Unknown',
-    opponent_avatar: opponent?.avatar_emoji || '👤',
-    opponent_avatar_url: opponent?.avatar_url || null,
-    xp_earned: isP1 ? match.xp_p1 : match.xp_p2,
-    coins_earned: isP1 ? match.coins_p1 : match.coins_p2,
-    duration_seconds: match.duration_seconds || 0,
-    created_at: match.created_at
+    opponent_name: opponent?.username || 'Unknown'
   };
+  if (!slim) {
+    view.opponent_avatar = opponent?.avatar_emoji || '👤';
+    view.opponent_avatar_url = opponent?.avatar_url || null;
+  }
+  view.xp_earned = isP1 ? match.xp_p1 : match.xp_p2;
+  view.coins_earned = isP1 ? match.coins_p1 : match.coins_p2;
+  view.duration_seconds = match.duration_seconds || 0;
+  view.created_at = match.created_at;
+  return view;
 }
 
 function matchDetail(match, viewerId) {
@@ -318,7 +388,7 @@ function chatListEntry(chat) {
 
 /** The dispute list only labels the disputed match; scoring data stays out. */
 function disputedMatch(match, viewerId) {
-  const summary = matchSummary(match, viewerId);
+  const summary = matchSummary(match, viewerId, { slim: true });
   return {
     id: summary.id,
     mode: summary.mode,
@@ -373,6 +443,9 @@ function adminUserDetail(user) {
 }
 
 module.exports = {
+  minimalSessionUser,
+  dashboardUser,
+  compactRank,
   SESSION_USER_COLUMNS,
   PUBLIC_USER_COLUMNS,
   FRIEND_COLUMNS,

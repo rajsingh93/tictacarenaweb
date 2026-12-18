@@ -73,10 +73,12 @@ async function list(user, { publicView = false, limit = 0, compact = false } = {
   }
   const [achievements, claimed, metrics] = await Promise.all([
     getCachedAchievements(),
-    many(
-      admin.from('user_achievements').select('achievement_id').eq('user_id', user.id),
-      'Could not load your achievements'
-    ),
+    publicView
+      ? Promise.resolve([])
+      : many(
+          admin.from('user_achievements').select('achievement_id').eq('user_id', user.id),
+          'Could not load your achievements'
+        ),
     rpc('get_achievement_metrics', { p_user_id: user.id }, 'Could not calculate achievement progress')
   ]);
 
@@ -145,14 +147,9 @@ async function claim(user, achievementId) {
     'Could not claim the achievement'
   );
 
-  const refreshed = await one(
-    admin.from('users').select('coins').eq('id', user.id).single(),
-    'Could not refresh your account'
-  );
-
   return {
     message: result?.message || 'Achievement claimed',
-    coins: result?.coins ?? refreshed.coins,
+    ...(result?.coins !== undefined ? { coins: Number(result.coins) || 0 } : {}),
     reward: result?.reward ?? achievement.reward_coins,
     achievement_id: id
   };

@@ -105,9 +105,34 @@ async function userDetail(id) {
     ? await adminSecurity.listSessions(userId, { limit: 10 }).catch(() => [])
     : [];
 
+  const banHistory = await many(
+    admin
+      .from('admin_activity')
+      .select('id, action, admin_username, details, created_at')
+      .eq('target_type', 'user')
+      .eq('target_id', String(userId))
+      .in('action', ['user.ban', 'user.suspend', 'user.unban'])
+      .order('created_at', { ascending: false })
+      .limit(20),
+    'Could not load ban history'
+  ).catch(() => []);
+
+  // `adminService.userDetail` nests the account row under `user`.
+  const account = base?.user || base || {};
+  const currentBan = account.is_banned
+    ? {
+        reason: account.ban_reason || '',
+        banned_until: account.banned_until || null,
+        permanent: !account.banned_until,
+        banned_at: (banHistory.find((row) => row.action !== 'user.unban') || {}).created_at || null
+      }
+    : null;
+
   const amounts = Array.isArray(coinStats) ? coinStats : [];
   return {
     ...base,
+    banHistory,
+    currentBan,
     verification: {
       is_verified: Boolean(verification?.is_verified),
       note: verification?.verification_note || null
@@ -180,43 +205,124 @@ async function updateUser(actor, req, id, patch = {}) {
   return { message: 'Player updated', user: safeUser(row) };
 }
 
-async function setBan(actor, req, id, { ban, reason, durationHours } = {}) {
+/**
+ * Only the owner and super admins may sanction another administrator. This
+ * stops a moderator or a regular admin from removing a peer by accident.
+ */
+async function assertBanPermission(req, target) {
+  if (adminSecurity.isOwnerEmail(target)) {
+    throw ApiError.forbidden('OWNER_PROTECTED', 'The site owner account cannot be moderated here');
+  }
+  if (!target.is_admin) return;
+
+  const access = req?.adminAccess;
+  if (access?.is_owner) return;
+  if (access?.role !== 'super_admin') {
+    throw ApiError.forbidden(
+      'ADMIN_PROTECTED',
+      'Only a super admin can sanction another administrator.'
+    );
+  }
+  const security = await adminSecurity.securityRow(target.id).catch(() => null);
+  if (security?.role === 'super_admin') {
+    throw ApiError.forbidden('ADMIN_PROTECTED', 'Only the owner can sanction a super admin.');
+  }
+}
+
+async function setBan(actor, req, id, { ban, reason, durationHours, note, expiresAt } = {}) {
   const userId = toId(id, 'player');
   if (String(actor.id) === String(userId)) throw ApiError.badRequest('CANNOT_BAN_SELF', 'You cannot moderate your own account');
   const target = await one(
-    admin.from('users').select('id, username, is_bot, email, is_banned').eq('id', userId).maybeSingle(),
+    admin
+      .from('users')
+      .select('id, username, is_bot, email, is_admin, is_banned, banned_until')
+      .eq('id', userId)
+      .maybeSingle(),
     'Could not load that player'
   );
   if (!target) throw ApiError.notFound('USER_NOT_FOUND', 'Player not found');
   if (target.is_bot) throw ApiError.badRequest('BOT_ACCOUNT', 'Bot accounts cannot be banned');
-  if (adminSecurity.isOwnerEmail(target)) {
-    throw ApiError.forbidden('OWNER_PROTECTED', 'The site owner account cannot be moderated here');
+  await assertBanPermission(req, target);
+
+  const now = Date.now();
+  const currentlyBanned =
+    Boolean(target.is_banned) &&
+    (!target.banned_until || new Date(target.banned_until).getTime() > now);
+
+  if (ban && currentlyBanned) {
+    throw ApiError.conflict('ALREADY_BANNED', 'This account is already banned. Lift the current ban first.');
+  }
+  if (!ban && !target.is_banned) {
+    throw ApiError.conflict('NOT_BANNED', 'This account is not banned.');
   }
 
-  const hours = Math.min(Math.max(Number(durationHours) || 0, 0), 24 * 365);
+  let untilIso = null;
+  let hours = 0;
+  if (ban) {
+    if (expiresAt) {
+      const parsed = new Date(expiresAt);
+      if (Number.isNaN(parsed.getTime())) {
+        throw ApiError.badRequest('INVALID_EXPIRY', 'Enter a valid ban expiry date.');
+      }
+      if (parsed.getTime() <= now + 60_000) {
+        throw ApiError.badRequest('INVALID_EXPIRY', 'The ban expiry must be in the future.');
+      }
+      untilIso = parsed.toISOString();
+      hours = Math.max(1, Math.round((parsed.getTime() - now) / 3600000));
+    } else {
+      hours = Math.min(Math.max(Number(durationHours) || 0, 0), 24 * 365);
+      untilIso = hours > 0 ? new Date(now + hours * 3600000).toISOString() : null;
+    }
+  }
+
+  const cleanReason = cleanText(reason, 300) || 'Moderated by an administrator';
+  const internalNote = cleanText(note, 500);
+  const actionAt = new Date(now).toISOString();
+
   const update = ban
     ? {
         is_banned: true,
         is_online: false,
-        ban_reason: cleanText(reason, 300) || 'Moderated by an administrator',
+        ban_reason: cleanReason,
         banned_by: actor.id,
-        banned_until: hours > 0 ? new Date(Date.now() + hours * 3600000).toISOString() : null,
-
-        session_invalid_before: new Date().toISOString()
+        banned_until: untilIso,
+        last_admin_action_at: actionAt,
+        // Every token issued before this instant is rejected, so the ban cannot
+        // be outlived by an already-open session.
+        session_invalid_before: actionAt
       }
     : {
         is_banned: false,
         is_online: false,
         ban_reason: null,
         banned_by: null,
-        banned_until: null
+        banned_until: null,
+        last_admin_action_at: actionAt
       };
 
   await one(
     admin.from('users').update(update).eq('id', userId).select('id').single(),
     'Could not update the account'
   );
+
   invalidateUserCache(userId);
+  require('../ban.service').markBanChanged();
+
+  let live = { endedGames: 0, sockets: 0 };
+  try {
+    const socketBan = require('../../socket/ban');
+    if (ban) {
+      live = socketBan.enforceBan(
+        { id: userId, username: target.username },
+        { reason: cleanReason, bannedUntil: untilIso }
+      );
+    } else {
+      socketBan.notifyUnban({ id: userId, username: target.username });
+    }
+  } catch (error) {
+    console.warn('[admin] realtime ban sync failed:', error.message);
+  }
+
   if (!ban) {
     await notify(userId, {
       type: 'system',
@@ -224,16 +330,36 @@ async function setBan(actor, req, id, { ban, reason, durationHours } = {}) {
       description: 'Your account has been restored. Please follow the arena rules to keep it in good standing.'
     });
   }
-  await audit.record(actor, ban ? (hours ? 'user.suspend' : 'user.ban') : 'user.unban', {
+
+  const auditAction = ban ? (untilIso ? 'user.suspend' : 'user.ban') : 'user.unban';
+  await audit.record(actor, auditAction, {
     targetType: 'user',
     targetId: userId,
-    details: { username: target.username, reason: update.ban_reason, durationHours: hours || null },
+    details: {
+      username: target.username,
+      reason: ban ? cleanReason : null,
+      note: internalNote || null,
+      durationHours: ban ? hours || null : null,
+      expires_at: untilIso,
+      permanent: Boolean(ban && !untilIso),
+      ended_games: live.endedGames,
+      disconnected_sockets: live.sockets
+    },
     req
   });
+
   return {
-    message: ban ? (hours ? `Player suspended for ${hours} hour${hours === 1 ? '' : 's'}` : 'Player banned') : 'Player unbanned',
+    message: ban
+      ? untilIso
+        ? `Player suspended until ${new Date(untilIso).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}`
+        : 'Player permanently banned'
+      : 'Player unbanned',
     is_banned: Boolean(ban),
-    banned_until: update.banned_until
+    banned_until: untilIso,
+    permanent: Boolean(ban && !untilIso),
+    reason: ban ? cleanReason : null,
+    note: internalNote || null,
+    live
   };
 }
 

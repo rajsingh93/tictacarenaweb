@@ -17,6 +17,11 @@ function listParams(query = {}, fallback = 25) {
   return { limit, page, from: (page - 1) * limit, to: page * limit - 1 };
 }
 
+/**
+ * Free text for a search or an `or()` filter. `cleanText` strips HTML and the
+ * `,` `.` `(` `)` `:` syntax that `or()` reads, and this escapes LIKE wildcards,
+ * so a search term can never add filters of its own.
+ */
 function searchTerm(value, max = 60) {
   return escapeLike(cleanText(value, max).replace(/[(),%*\\]/g, '').trim());
 }

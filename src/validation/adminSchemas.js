@@ -53,7 +53,9 @@ const userUpdateSchema = z
 const banSchema = z.object({
   ban: z.boolean(),
   reason: z.string().trim().max(300).optional(),
-  durationHours: z.coerce.number().int().min(0).max(8760).optional()
+  note: z.string().trim().max(500).optional(),
+  durationHours: z.coerce.number().int().min(0).max(8760).optional(),
+  expiresAt: z.string().trim().max(64).optional()
 });
 
 const verificationSchema = z.object({
@@ -263,7 +265,7 @@ const flagSchema = z.object({
 const jobSchema = z.object({
   id: z.coerce.number().int().positive().optional(),
   name: z.string().trim().min(2).max(100),
-  type: z.enum(['retention_cleanup', 'leaderboard_snapshot', 'notification_campaign', 'system_snapshot']),
+  type: z.enum(['retention_cleanup', 'leaderboard_snapshot', 'notification_campaign', 'system_snapshot', 'platform_monitor', 'platform_backup']),
   recurrence: z.enum(['once', 'hourly', 'daily', 'weekly', 'monthly']).optional(),
   payload: z.record(z.any()).optional(),
   is_active: z.boolean().optional(),
@@ -306,6 +308,58 @@ const retentionSchema = z
   })
   .refine((value) => Object.keys(value).length > 0, 'No retention values were supplied');
 
+const monitoredDomainSchema = z
+  .object({
+    url: z.string().trim().min(4).max(300).optional(),
+    host: z.string().trim().min(4).max(200).optional(),
+    label: z.string().trim().max(80).optional(),
+    kind: z.enum(['frontend', 'api', 'custom']).optional(),
+    check_interval_minutes: z.coerce.number().int().min(5).max(1440).optional()
+  })
+  .refine((value) => value.url || value.host, 'Enter a domain or URL');
+
+const alertRuleSchema = z.object({
+  id: z.coerce.number().int().positive().optional(),
+  name: z.string().trim().min(3).max(100),
+  description: z.string().trim().max(300).optional(),
+  metric: z.string().trim().min(2).max(60),
+  comparator: z.enum(['gt', 'gte', 'lt', 'lte']).optional(),
+  threshold: z.coerce.number().finite(),
+  severity: z.enum(['info', 'warning', 'critical']).optional(),
+  cooldown_minutes: z.coerce.number().int().min(0).max(10080).optional(),
+  enabled: z.boolean().optional()
+});
+
+const alertEventUpdateSchema = z.object({
+  status: z.enum(['open', 'acknowledged', 'resolved']),
+  note: z.string().trim().max(500).optional()
+});
+
+const incidentSchema = z
+  .object({
+    id: z.coerce.number().int().positive().optional(),
+    title: z.string().trim().min(4).max(140).optional(),
+    summary: z.string().trim().max(2000).optional(),
+    severity: z.enum(['low', 'medium', 'high', 'critical']).optional(),
+    status: z.enum(['investigating', 'identified', 'monitoring', 'resolved']).optional(),
+    component: z.string().trim().max(80).optional(),
+    started_at: z.string().trim().max(64).nullable().optional(),
+    postmortem: z.string().trim().max(10000).optional()
+  })
+  .refine((value) => value.id || value.title, 'Give the incident a title');
+
+const incidentUpdateSchema = z.object({
+  message: z.string().trim().min(3).max(2000),
+  status: z.enum(['investigating', 'identified', 'monitoring', 'resolved']).optional(),
+  postmortem: z.string().trim().max(10000).optional()
+});
+
+const backupSchema = z.object({
+  label: z.string().trim().min(3).max(100).optional(),
+  scope: z.enum(['config', 'operations']).optional(),
+  note: z.string().trim().max(300).optional()
+});
+
 module.exports = {
   adminLoginSchema,
   admin2faSchema,
@@ -339,5 +393,11 @@ module.exports = {
   jobSchema,
   achievementSchema,
   retentionSchema,
-  maintenanceSchema
+  maintenanceSchema,
+  monitoredDomainSchema,
+  alertRuleSchema,
+  alertEventUpdateSchema,
+  incidentSchema,
+  incidentUpdateSchema,
+  backupSchema
 };

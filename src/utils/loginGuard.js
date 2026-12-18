@@ -24,7 +24,14 @@ function assertAllowed(key) {
   const now = Date.now();
   prune(now);
   const entry = attempts.get(key);
-  if (!entry || !entry.lockedUntil || entry.lockedUntil <= now) return;
+  if (!entry) return;
+  if (!entry.lockedUntil) return;
+  if (entry.lockedUntil <= now) {
+    // The lockout has elapsed: drop the entry so the user gets a fresh window.
+    // Otherwise count stays at MAX_FAILURES and one more typo re-locks them.
+    attempts.delete(key);
+    return;
+  }
   const seconds = Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000));
   throw ApiError.tooMany(
     'LOGIN_LOCKED',
