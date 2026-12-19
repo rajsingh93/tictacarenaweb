@@ -3,12 +3,72 @@
 const { admin, one, many, rpc } = require('../utils/db');
 const settingsService = require('./settings.service');
 const audit = require('./audit.service');
+const trafficService = require('./traffic.service');
 
 const OVERLAP_WINDOW_MS = 15 * 60 * 1000;
 const HISTORY_LIMIT = 10;
+const EPHEMERAL_HOURS = 24;
+const EPHEMERAL_BATCH = 500;
+const EPHEMERAL_MAX_BATCHES = 40;
 
 function iso(value) {
   return value ? new Date(value).toISOString() : null;
+}
+
+async function pruneTable(table, column, cutoff, message) {
+  let deleted = 0;
+  for (let step = 0; step < EPHEMERAL_MAX_BATCHES; step += 1) {
+    const rows = await many(
+      admin
+        .from(table)
+        .select('id')
+        .lt(column, cutoff)
+        .order(column, { ascending: true })
+        .order('id', { ascending: true })
+        .limit(EPHEMERAL_BATCH),
+      message
+    );
+    if (!rows.length) break;
+    const ids = rows.map((row) => row.id);
+    const removed = await many(
+      admin.from(table).delete().in('id', ids).select('id'),
+      message
+    );
+    deleted += removed.length;
+    if (removed.length < EPHEMERAL_BATCH) break;
+  }
+  return deleted;
+}
+
+// Deletes short-lived data (private chat, world chat and expired signup
+// reservations) once it is older than 24 hours. Runs every hour from the
+// server so the database keeps only the recent conversation window.
+async function pruneEphemeral({ hours = EPHEMERAL_HOURS } = {}) {
+  const span = Math.min(Math.max(Number(hours) || EPHEMERAL_HOURS, 1), 720);
+  const cutoff = new Date(Date.now() - span * 60 * 60 * 1000).toISOString();
+  const chatMessages = await pruneTable(
+    'chat_messages',
+    'created_at',
+    cutoff,
+    'Could not prune old private messages'
+  );
+  const worldMessages = await pruneTable(
+    'world_chat_messages',
+    'created_at',
+    cutoff,
+    'Could not prune old world chat messages'
+  );
+  const signupIntents = await pruneTable(
+    'signup_intents',
+    'expires_at',
+    cutoff,
+    'Could not prune expired signup reservations'
+  );
+  return {
+    retentionHours: span,
+    deleted: { chatMessages, worldMessages, signupIntents },
+    deletedTotal: chatMessages + worldMessages + signupIntents
+  };
 }
 
 async function activeRun() {
@@ -79,7 +139,29 @@ async function run({ actor = null, req = null, triggerSource = 'manual' } = {}) 
     );
 
     const skipped = Boolean(result?.skipped);
-    const counts = result?.deleted || {};
+    const counts = { ...(result?.deleted || {}) };
+    // Traffic aggregates and raw visitor sessions follow their own retention:
+    // sessions 30 days, daily/hourly aggregates 12 months.
+    try {
+      const trafficCounts = await trafficService.prune();
+      if (trafficCounts && !trafficCounts.skipped) {
+        for (const [key, value] of Object.entries(trafficCounts)) {
+          if (typeof value === 'number') counts[`traffic_${key}`] = value;
+        }
+      }
+    } catch (error) {
+      console.warn('[cleanup] traffic prune failed:', error.message);
+    }
+    try {
+      const ephemeral = await pruneEphemeral();
+      if (ephemeral.deleted.chatMessages) counts.chatMessages = ephemeral.deleted.chatMessages;
+      if (ephemeral.deleted.worldMessages) counts.worldMessages = ephemeral.deleted.worldMessages;
+      if (ephemeral.deleted.signupIntents) {
+        counts.signupIntents = (Number(counts.signupIntents) || 0) + ephemeral.deleted.signupIntents;
+      }
+    } catch (error) {
+      console.warn('[cleanup] ephemeral prune failed:', error.message);
+    }
     const duration = Date.now() - started;
     await admin
       .from('cleanup_runs')
@@ -130,4 +212,11 @@ async function run({ actor = null, req = null, triggerSource = 'manual' } = {}) 
   }
 }
 
-module.exports = { run, history, activeRun, HISTORY_LIMIT };
+module.exports = {
+  run,
+  history,
+  activeRun,
+  pruneEphemeral,
+  HISTORY_LIMIT,
+  EPHEMERAL_HOURS
+};

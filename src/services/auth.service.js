@@ -481,6 +481,41 @@ async function createGuestProfile(authUser) {
   );
 }
 
+/**
+ * Restores the same anonymous guest from the signed guest-link cookie without
+ * creating a new Supabase user. Returns the public user row, or null when the
+ * link is missing, expired or no longer belongs to a guest account.
+ */
+async function recoverGuestFromLink(req, res) {
+  const link = readGuestLink(req);
+  if (!link?.authUserId) return null;
+
+  try {
+    await guestClient(req, res, link.authUserId);
+  } catch (error) {
+    if (error?.code === 'GUEST_SESSION_EXPIRED') return null;
+    throw error;
+  }
+
+  const { data: row, error } = await admin
+    .from('users')
+    .select(USER_AUTH_COLUMNS)
+    .eq('auth_user_id', link.authUserId)
+    .maybeSingle();
+  if (error) throw new ApiError(502, 'DATABASE_ERROR', 'Could not load your guest profile');
+  if (!row || !row.is_anonymous) {
+    clearGuestLink(res, req);
+    return null;
+  }
+
+  const cleared = await banService.clearExpiredBan(row);
+  if (banService.banInfo(cleared)) throw banService.banError(cleared);
+  if (row.is_banned && !banService.banInfo(cleared)) {
+    require('../middleware/auth').invalidateUserCache(row.id);
+  }
+  return touchLogin(cleared);
+}
+
 async function startGuest(req, res) {
   // `optionalAuth` hides a rejected session, so a banned guest could otherwise
   // receive a fresh anonymous account just by reloading the site. Check the
@@ -504,6 +539,20 @@ async function startGuest(req, res) {
       ...sessionPayload(req.user),
       is_anonymous: Boolean(req.user.is_anonymous),
       reused: true
+    };
+  }
+
+  // The short-lived session cookie may be invalid or revoked while the signed
+  // guest-link cookie still proves ownership of the same Supabase guest. Refresh
+  // that link and reuse the existing row instead of creating a duplicate guest.
+  const recovered = await recoverGuestFromLink(req, res);
+  if (recovered) {
+    return {
+      ...sessionPayload(recovered),
+      is_anonymous: true,
+      reused: true,
+      recovered: true,
+      message: 'Welcome back! Your previous guest session was restored.'
     };
   }
 
@@ -1879,6 +1928,7 @@ module.exports = {
   changePassword,
   deleteAccount,
   startGuest,
+  recoverGuestFromLink,
   upgradeGuest,
   verifyGuestUpgrade,
   resendGuestUpgrade,

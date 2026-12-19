@@ -8,8 +8,10 @@ const { createSocketServer } = require('./socket');
 const { start: startEventLoopMonitor, stop: stopEventLoopMonitor } = require('./utils/eventLoop');
 const adminSystem = require('./services/adminSystem.service');
 const settingsService = require('./services/settings.service');
+const cleanupService = require('./services/cleanup.service');
 
 let jobTimer = null;
+let ephemeralTimer = null;
 
 const app = createApp();
 const server = http.createServer(app);
@@ -49,6 +51,27 @@ server.listen(env.port, HOST, () => {
   } else {
     console.log('Background jobs: disabled (RUN_BACKGROUND_JOBS=false)');
   }
+
+  // Short-lived data (private chat, world chat, expired signup reservations)
+  // is removed once it is older than 24 hours. The hourly timer keeps the
+  // delay small without adding load to request paths. It runs even when the
+  // admin background jobs are disabled.
+  const pruneEphemeral = () => {
+    cleanupService
+      .pruneEphemeral()
+      .then((result) => {
+        if (result.deletedTotal > 0) {
+          console.log(
+            `[cleanup] removed ${result.deletedTotal} rows older than ${result.retentionHours}h`,
+            result.deleted
+          );
+        }
+      })
+      .catch((error) => console.warn('[cleanup] ephemeral prune failed:', error.message));
+  };
+  ephemeralTimer = setInterval(pruneEphemeral, 60 * 60 * 1000);
+  ephemeralTimer.unref?.();
+  setTimeout(pruneEphemeral, 15_000).unref?.();
   console.log(`TicTacArena running at ${env.siteUrl} (port ${env.port})`);
   console.log(`Listening on ${HOST}:${env.port}`);
   if (!env.isProduction && HOST === '0.0.0.0') {
@@ -74,6 +97,7 @@ function shutdown(signal) {
 
   stopEventLoopMonitor();
   if (jobTimer) clearInterval(jobTimer);
+  if (ephemeralTimer) clearInterval(ephemeralTimer);
   io.close(() => {
 
     if (typeof server.closeAllConnections === 'function') server.closeAllConnections();

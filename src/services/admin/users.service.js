@@ -235,7 +235,7 @@ async function setBan(actor, req, id, { ban, reason, durationHours, note, expire
   const target = await one(
     admin
       .from('users')
-      .select('id, username, is_bot, email, is_admin, is_banned, banned_until')
+      .select('id, username, is_bot, email, is_admin, is_banned, banned_until, last_admin_action_at, session_invalid_before')
       .eq('id', userId)
       .maybeSingle(),
     'Could not load that player'
@@ -279,6 +279,13 @@ async function setBan(actor, req, id, { ban, reason, durationHours, note, expire
   const internalNote = cleanText(note, 500);
   const actionAt = new Date(now).toISOString();
 
+  // Ban enforcement is checked on every authenticated request and socket
+  // event. Keeping the existing session token valid lets the same guest
+  // identity return after an unban or expiry. Only a legacy ban that wrote
+  // session_invalid_before is cleared here, and only when that revocation came
+  // from the ban itself.
+  const banService = require('../ban.service');
+  const releaseLegacyRevocation = !ban && banService.isBanSessionRevocation(target);
   const update = ban
     ? {
         is_banned: true,
@@ -286,10 +293,7 @@ async function setBan(actor, req, id, { ban, reason, durationHours, note, expire
         ban_reason: cleanReason,
         banned_by: actor.id,
         banned_until: untilIso,
-        last_admin_action_at: actionAt,
-        // Every token issued before this instant is rejected, so the ban cannot
-        // be outlived by an already-open session.
-        session_invalid_before: actionAt
+        last_admin_action_at: actionAt
       }
     : {
         is_banned: false,
@@ -297,7 +301,8 @@ async function setBan(actor, req, id, { ban, reason, durationHours, note, expire
         ban_reason: null,
         banned_by: null,
         banned_until: null,
-        last_admin_action_at: actionAt
+        last_admin_action_at: actionAt,
+        ...(releaseLegacyRevocation ? { session_invalid_before: null } : {})
       };
 
   await one(
@@ -306,7 +311,7 @@ async function setBan(actor, req, id, { ban, reason, durationHours, note, expire
   );
 
   invalidateUserCache(userId);
-  require('../ban.service').markBanChanged();
+  banService.markBanChanged();
 
   let live = { endedGames: 0, sockets: 0 };
   try {

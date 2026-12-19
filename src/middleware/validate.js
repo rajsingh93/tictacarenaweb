@@ -19,8 +19,14 @@ function validate(schema, source = 'body') {
 
 function numericParam(name = 'id') {
   return function numericParamMiddleware(req, res, next) {
-    const value = Number(req.params[name]);
-    if (!Number.isInteger(value) || value <= 0) {
+    const raw = String(req.params[name] ?? '');
+    // Digits only, so signs, decimals, exponents and huge values are rejected
+    // before they can reach the database.
+    if (!/^\d+$/.test(raw)) {
+      return next(ApiError.badRequest('INVALID_ID', 'Invalid identifier'));
+    }
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value <= 0) {
       return next(ApiError.badRequest('INVALID_ID', 'Invalid identifier'));
     }
     req.params[name] = value;

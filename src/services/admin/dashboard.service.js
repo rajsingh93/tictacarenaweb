@@ -28,6 +28,7 @@ function delta(current, previous) {
 // last_seen values replaces three separate exact counts. Cached briefly
 // because the dashboard polls every 60s.
 let audienceCache = { value: null, expires: 0 };
+let audiencePromise = null;
 
 async function computeAudience() {
   const now = Date.now();
@@ -63,9 +64,17 @@ async function computeAudience() {
 
 async function audienceStats() {
   if (audienceCache.value && audienceCache.expires > Date.now()) return audienceCache.value;
-  const value = await computeAudience();
-  audienceCache = { value, expires: Date.now() + 30_000 };
-  return value;
+  if (audiencePromise) return audiencePromise;
+  audiencePromise = (async () => {
+    try {
+      const value = await computeAudience();
+      audienceCache = { value, expires: Date.now() + 30_000 };
+      return value;
+    } finally {
+      audiencePromise = null;
+    }
+  })();
+  return audiencePromise;
 }
 
 async function dashboard(input = {}) {

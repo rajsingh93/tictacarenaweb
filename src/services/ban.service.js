@@ -11,7 +11,7 @@ const { ApiError } = require('../utils/ApiError');
  * stops blocking at its verified expiry time; nothing else clears it.
  */
 
-const BAN_COLUMNS = 'id, username, is_banned, ban_reason, banned_until, last_admin_action_at';
+const BAN_COLUMNS = 'id, username, is_banned, ban_reason, banned_until, last_admin_action_at, session_invalid_before';
 
 let bannedCache = { at: 0, ids: new Set() };
 
@@ -29,6 +29,18 @@ function isExpired(row) {
 
 function isActive(row) {
   return Boolean(row?.is_banned) && !isExpired(row);
+}
+
+/**
+ * Older ban code also wrote session_invalid_before. A row counts as carrying
+ * that legacy revocation only when both timestamps came from the same ban
+ * action; a separate logout/password revocation must stay in force.
+ */
+function isBanSessionRevocation(row) {
+  if (!row?.session_invalid_before || !row?.last_admin_action_at) return false;
+  const revokedAt = new Date(row.session_invalid_before).getTime();
+  const actionAt = new Date(row.last_admin_action_at).getTime();
+  return Number.isFinite(revokedAt) && Number.isFinite(actionAt) && revokedAt === actionAt;
 }
 
 /**
@@ -68,16 +80,20 @@ function assertNotBanned(row) {
  */
 async function clearExpiredBan(row) {
   if (!isExpired(row)) return row;
+  const releaseSession = isBanSessionRevocation(row);
+  const update = { is_banned: false, ban_reason: null, banned_until: null, banned_by: null };
+  if (releaseSession) update.session_invalid_before = null;
   const cleared = {
     ...row,
     is_banned: false,
     ban_reason: null,
     banned_until: null,
-    last_admin_action_at: new Date().toISOString()
+    last_admin_action_at: new Date().toISOString(),
+    ...(releaseSession ? { session_invalid_before: null } : {})
   };
   admin
     .from('users')
-    .update({ is_banned: false, ban_reason: null, banned_until: null, banned_by: null })
+    .update(update)
     .eq('id', row.id)
     .then(() => {})
     .catch(() => {});
@@ -123,6 +139,7 @@ module.exports = {
   banInfo,
   banError,
   assertNotBanned,
+  isBanSessionRevocation,
   clearExpiredBan,
   getStatus,
   bannedIds,

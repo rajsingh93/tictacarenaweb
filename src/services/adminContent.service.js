@@ -950,12 +950,16 @@ async function saveSeo(actor, req, { seo, branding, structuredData } = {}) {
 const PUBLIC_SITE_TTL_MS = 60 * 1000;
 const PUBLIC_PAGE_TTL_MS = 60 * 1000;
 const PUBLIC_REDIRECTS_TTL_MS = 60 * 1000;
+const PUBLIC_SITEMAP_TTL_MS = 60 * 1000;
 let publicSiteCache = null;
 let publicSiteCacheAt = 0;
 let publicSitePromise = null;
 let publicRedirectsCache = null;
 let publicRedirectsCacheAt = 0;
 let publicRedirectsPromise = null;
+let publicSitemapCache = null;
+let publicSitemapCacheAt = 0;
+let publicSitemapPromise = null;
 const publicPageCache = new Map();
 const publicPagePromises = new Map();
 
@@ -964,6 +968,8 @@ function invalidatePublicCaches(slug = null) {
   publicSiteCacheAt = 0;
   publicRedirectsCache = null;
   publicRedirectsCacheAt = 0;
+  publicSitemapCache = null;
+  publicSitemapCacheAt = 0;
   if (slug) {
     publicPageCache.delete(String(slug).trim().toLowerCase());
   } else {
@@ -1080,7 +1086,40 @@ async function publicRedirects() {
 }
 
 async function sitemap() {
-  const [seo, pages] = await Promise.all([settingsService.seo().catch(() => ({})), listPages({ status: 'published', limit: 100 })]);
+  if (publicSitemapCache && Date.now() - publicSitemapCacheAt < PUBLIC_SITEMAP_TTL_MS) {
+    return publicSitemapCache;
+  }
+  if (publicSitemapPromise) return publicSitemapPromise;
+  publicSitemapPromise = (async () => {
+    try {
+      const value = await buildSitemap();
+      publicSitemapCache = value;
+      publicSitemapCacheAt = Date.now();
+      return value;
+    } finally {
+      publicSitemapPromise = null;
+    }
+  })();
+  return publicSitemapPromise;
+}
+
+async function buildSitemap() {
+  // Only the public static slugs can appear in the sitemap. Select just the
+  // columns it needs instead of loading page bodies for every published row.
+  const slugFilter = [...PUBLIC_PAGE_SLUGS].map((slug) => `slug.ilike.${slug}`).join(',');
+  const [seo, pages] = await Promise.all([
+    settingsService.seo().catch(() => ({})),
+    many(
+      admin
+        .from('cms_pages')
+        .select('slug, status, no_index, updated_at, og_image')
+        .or(slugFilter)
+        .eq('status', 'published')
+        .order('updated_at', { ascending: false })
+        .limit(100),
+      'Could not load CMS pages'
+    ).catch(() => [])
+  ]);
   const base = String(seo.canonicalBase || env.siteUrl || '').replace(/\/$/, '');
   if (seo.indexingEnabled === false) {
     return '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>';
@@ -1101,15 +1140,16 @@ async function sitemap() {
       }
     ])
   );
-  pages.rows.forEach((page) => {
-    if (page.no_index || page.status !== 'published' || !PUBLIC_PAGE_SLUGS.has(page.slug)) return;
-    const path = `/${page.slug}`;
+  pages.forEach((page) => {
+    const slug = String(page.slug || '').toLowerCase();
+    if (page.no_index || page.status !== 'published' || !PUBLIC_PAGE_SLUGS.has(slug)) return;
+    const path = `/${slug}`;
     if (RESTRICTED_PATHS.some((restricted) => path === restricted || path.startsWith(`${restricted}/`))) return;
     urls.set(path, {
       loc: `${base}${path}`,
       priority: '0.6',
       lastmod: page.updated_at,
-      image: toAbs(page.og_image || STATIC_PAGE_DEFAULTS[page.slug]?.ogImage || seo.ogImage)
+      image: toAbs(page.og_image || STATIC_PAGE_DEFAULTS[slug]?.ogImage || seo.ogImage)
     });
   });
   const body = [...urls.values()]

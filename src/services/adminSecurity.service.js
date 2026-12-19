@@ -235,6 +235,13 @@ async function recordSession(user, token, req, { twoFactorVerified = false } = {
 async function ensureAdminSession(req) {
   const token = sessionTokenFromRequest(req);
   if (!token) throw ApiError.unauthorized('NO_SESSION', 'Please sign in to continue');
+  // Old password-only sessions must not keep working once 2FA is required.
+  if (req.adminAccess?.security?.require_2fa && !req.adminAccess?.totp_enabled) {
+    throw ApiError.unauthorized(
+      'ADMIN_2FA_SETUP_REQUIRED',
+      'Set up two-factor authentication before using the admin console'
+    );
+  }
   const hash = sha256(token);
   const cached = SESSION_CACHE.get(hash);
   if (cached && Date.now() - cached.checked < SESSION_TTL_MS) {
@@ -591,11 +598,11 @@ function publicAdminUser(user, access, security = null, equippedAvatar = null) {
   };
 }
 
-function challengeToken(user) {
+function challengeToken(user, purpose = 'admin_2fa') {
   return sign(
     {
       sub: String(user.id),
-      purpose: 'admin_2fa',
+      purpose,
       nonce: crypto.randomBytes(12).toString('hex')
     },
     '10m'
@@ -701,6 +708,39 @@ async function login({ email, password, req }) {
     };
   }
 
+  // A required-but-not-yet-enabled account must set up an authenticator before
+  // it gets a session. No cookie is issued until the first code is verified.
+  if (security?.require_2fa) {
+    const secret = totp.generateSecret();
+    await admin
+      .from('admin_security')
+      .update({ totp_pending_secret: encrypt(secret) })
+      .eq('user_id', user.id);
+    await recordLoginEvent({
+      user,
+      req,
+      success: true,
+      reason: '2FA_SETUP_REQUIRED',
+      risk: await assessRisk({ user, email: user.email, req })
+    });
+    return {
+      verified: true,
+      requires2fa: true,
+      requires2faSetup: true,
+      challengeToken: challengeToken(user, 'admin_2fa_setup'),
+      setup: {
+        secret,
+        otpauthUrl: totp.otpauthUrl({ secret, email: user.email }),
+        issuer: 'TicTacArena Admin'
+      },
+      user: {
+        username: user.username,
+        email: user.email,
+        avatar_emoji: user.avatar_emoji
+      }
+    };
+  }
+
   return issueLogin(user, req, access, security);
 }
 
@@ -757,7 +797,7 @@ async function complete2fa({ challengeToken, code, req }) {
     throw ApiError.unauthorized('INVALID_CHALLENGE', 'This verification request has expired');
   }
   const nonce = String(payload.nonce || '');
-  if (payload.purpose !== 'admin_2fa' || !nonce || CONSUMED_2FA_NONCES.has(nonce)) {
+  if (!['admin_2fa', 'admin_2fa_setup'].includes(payload.purpose) || !nonce || CONSUMED_2FA_NONCES.has(nonce)) {
     throw ApiError.unauthorized('INVALID_CHALLENGE', 'This verification request is invalid or has already been used');
   }
 
@@ -767,6 +807,58 @@ async function complete2fa({ challengeToken, code, req }) {
   if (!access) throw ApiError.forbidden('ADMIN_ACCESS_REQUIRED', 'Administrator access is required');
   const security = await assertIpAllowed(user, req);
   if (!security?.totp_enabled) {
+    // First sign-in of an account where 2FA is required: the code proves the
+    // pending authenticator works, then the account is fully enrolled and the
+    // first admin session is issued.
+    if (security?.require_2fa) {
+      const pending = decrypt(security?.totp_pending_secret);
+      if (!pending) {
+        throw ApiError.badRequest('2FA_SETUP_REQUIRED', 'Start two-factor setup first');
+      }
+      const key = `admin_2fa:${user.id}`;
+      loginGuard.assertAllowed(key);
+      if (!totp.verify(pending, code)) {
+        loginGuard.recordFailure(key);
+        const risk = await assessRisk({ user, email: user.email, req });
+        await recordLoginEvent({
+          user,
+          req,
+          success: false,
+          reason: 'INVALID_2FA',
+          risk: { level: 'high', reasons: [...risk.reasons, 'Invalid two-factor code'] }
+        });
+        throw ApiError.unauthorized('INVALID_2FA', 'That authentication code is not valid');
+      }
+      loginGuard.clear(key);
+      if (!consume2faNonce(nonce)) {
+        throw ApiError.unauthorized('INVALID_CHALLENGE', 'This verification request has already been used');
+      }
+      const recoveryCodes = totp.generateRecoveryCodes();
+      const hashes = recoveryCodes.map((entry) => sha256(entry.replace(/-/g, '')));
+      const enabledAt = new Date().toISOString();
+      await admin
+        .from('admin_security')
+        .update({
+          totp_secret: encrypt(pending),
+          totp_pending_secret: null,
+          totp_enabled: true,
+          require_2fa: true,
+          recovery_codes: hashes,
+          last_2fa_at: enabledAt
+        })
+        .eq('user_id', user.id);
+      invalidateAccess(user.id);
+      require('../middleware/auth').invalidateUserCache(user.id);
+      await audit.record(user, 'security.2fa.enable', {
+        targetType: 'user',
+        targetId: user.id,
+        req
+      });
+      const nextAccess = (await getAccess(user, { refresh: true })) || access;
+      const nextSecurity = { ...security, ...{ totp_enabled: true, totp_secret: encrypt(pending), totp_pending_secret: null, last_2fa_at: enabledAt } };
+      const result = await issueLogin(user, req, nextAccess, nextSecurity, { twoFactorVerified: true });
+      return { ...result, recoveryCodes };
+    }
     consume2faNonce(nonce);
     return issueLogin(user, req, access, security);
   }
@@ -1050,6 +1142,16 @@ async function updateSecurity(actor, targetId, patch = {}, req) {
 
   const update = {};
   if (typeof patch.require_2fa === 'boolean') update.require_2fa = patch.require_2fa;
+  // Turning the policy off for a member who already has an authenticator also
+  // removes his authenticator, so the member signs in with a password only.
+  // A voluntary authenticator (policy was already off) is not touched.
+  const removeAuthenticator = row.require_2fa && patch.require_2fa === false && Boolean(row.totp_enabled);
+  if (removeAuthenticator) {
+    update.totp_enabled = false;
+    update.totp_secret = null;
+    update.totp_pending_secret = null;
+    update.recovery_codes = [];
+  }
   if (patch.ip_allowlist !== undefined) {
     if (!Array.isArray(patch.ip_allowlist)) {
       throw ApiError.badRequest('INVALID_ALLOWLIST', 'IP allowlist must be a list');
@@ -1074,13 +1176,29 @@ async function updateSecurity(actor, targetId, patch = {}, req) {
     'Could not update administrator security'
   );
   invalidateAccess(target.id);
+  if (removeAuthenticator) {
+    require('../middleware/auth').invalidateUserCache(target.id);
+  }
   await audit.record(actor.user || { id: actor.user_id, username: actor.username }, 'security.policy.update', {
     targetType: 'user',
     targetId: target.id,
     details: update,
     req
   });
-  return { message: 'Security policy updated', security: surfaceSecurity(updated) };
+  if (removeAuthenticator) {
+    await audit.record(actor.user || { id: actor.user_id, username: actor.username }, 'security.2fa.disable', {
+      targetType: 'user',
+      targetId: target.id,
+      details: { via: 'policy' },
+      req
+    });
+  }
+  return {
+    message: removeAuthenticator
+      ? 'Security policy updated. Two-factor authentication is now off for this member.'
+      : 'Security policy updated',
+    security: surfaceSecurity(updated)
+  };
 }
 
 const ADMIN_LIST_COLUMNS = 'id, username, email, avatar_url, avatar_emoji';
@@ -1219,10 +1337,6 @@ async function updateStaff(actor, userId, patch = {}, req) {
     throw ApiError.forbidden('ADMIN_PERMISSION_REQUIRED', 'You cannot manage staff');
   }
   const target = await staffTarget(userId, actor);
-  if (patch.require_2fa === false && target.security?.totp_enabled) {
-    // Turning the requirement off does not remove an enabled authenticator.
-    // The member keeps their own 2FA until they disable it themselves.
-  }
   const result = await updateSecurity(actor, target.id, patch, req);
   const refreshed = await staffTarget(target.id, actor);
   return {

@@ -242,7 +242,11 @@ async function exportData(query = {}) {
 }
 
 function csvCell(value) {
-  const text = value === null || value === undefined ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+  let text = value === null || value === undefined ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+  // Spreadsheet apps treat a cell that starts with =, +, - or @ (or a tab or
+  // carriage return) as a formula. A leading apostrophe keeps player-supplied
+  // text such as ticket subjects as plain text.
+  if (!/^-?\d+(\.\d+)?$/.test(text) && (/^\s*[=+\-@]/.test(text) || /^[\t\r]/.test(text))) text = `'${text}`;
   return `"${text.replace(/"/g, '""')}"`;
 }
 

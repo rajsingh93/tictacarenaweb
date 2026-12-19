@@ -6,7 +6,7 @@ const statsService = require('../services/stats.service');
 const presence = require('../socket/presence');
 const { setSessionCookie, clearSessionCookie } = require('../utils/cookies');
 const { signSession } = require('../utils/jwt');
-const { invalidateUserCache } = require('../middleware/auth');
+const { invalidateUserCache, applyAccessContext } = require('../middleware/auth');
 const { sessionUser, minimalSessionUser } = require('../utils/mappers');
 const loginGuard = require('../utils/loginGuard');
 const env = require('../config/env');
@@ -106,15 +106,27 @@ async function me(req, res) {
 }
 
 async function session(req, res) {
-  if (!req.user) {
+  let user = req.user;
+  if (!user) {
+    try {
+      const recovered = await authService.recoverGuestFromLink(req, res);
+      if (recovered) {
+        user = applyAccessContext({ ...recovered });
+        setSessionCookie(res, signSession(user), req);
+      }
+    } catch (_) {
+      user = null;
+    }
+  }
+  if (!user) {
     return res.json({ authenticated: false, user: null });
   }
   if (req.query?.minimal === '1') {
-    return res.json({ authenticated: true, user: minimalSessionUser(req.user) });
+    return res.json({ authenticated: true, user: minimalSessionUser(user) });
   }
   const [data, extras] = await Promise.all([
-    authService.me(req.user),
-    userService.me(req.user)
+    authService.me(user),
+    userService.me(user)
   ]);
   return res.json({ authenticated: true, ...data, user: extras.user, equipped: extras.equipped });
 }

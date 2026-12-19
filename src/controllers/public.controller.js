@@ -9,6 +9,7 @@ const featureFlagService = require('../services/featureFlag.service');
 const reportService = require('../services/report.service');
 const env = require('../config/env');
 const metrics = require('../utils/metrics');
+const trafficService = require('../services/traffic.service');
 
 async function contact(req, res) {
   res.status(201).json(await supportService.create(req.user, req.body));
@@ -72,24 +73,15 @@ async function clientMetrics(req, res) {
   res.status(204).end();
 }
 
+// Accepts a batch of page-view and heartbeat events from the first-party
+// tracker, and the older single-visit payload. Events are buffered in memory
+// and written as daily/hourly aggregates at most once every 20 seconds.
 async function trackVisit(req, res) {
-  const body = req.body || {};
-  let keyword = body.keyword;
-  if (!keyword && body.referrer) {
-    try {
-      const url = new URL(body.referrer);
-      keyword = url.searchParams.get('q') || url.searchParams.get('p') || url.searchParams.get('query') || '';
-    } catch (_) {
-      keyword = '';
-    }
+  try {
+    trafficService.ingest(req, req.body || {});
+  } catch (error) {
+    console.warn('[traffic] ingest failed:', error.message);
   }
-  metrics.recordClientReport({
-    url: body.url || req.headers.referer,
-    referrer: body.referrer || req.headers.referer,
-    keyword,
-    userAgent: body.userAgent || req.headers['user-agent'],
-    ip: req.ip || req.headers['x-forwarded-for']
-  });
   res.status(204).end();
 }
 

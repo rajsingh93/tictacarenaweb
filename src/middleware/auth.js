@@ -62,12 +62,18 @@ function invalidateUserCache(id) {
 function clearExpiredSuspension(user) {
   if (!user?.is_banned || !user.banned_until) return user;
   if (new Date(user.banned_until).getTime() > Date.now()) return user;
+  const releaseSession = banService.isBanSessionRevocation(user);
   user.is_banned = false;
   user.banned_until = null;
   user.ban_reason = null;
+  const update = { is_banned: false, banned_until: null, ban_reason: null, banned_by: null };
+  if (releaseSession) {
+    user.session_invalid_before = null;
+    update.session_invalid_before = null;
+  }
   admin
     .from('users')
-    .update({ is_banned: false, banned_until: null, ban_reason: null, banned_by: null })
+    .update(update)
     .eq('id', user.id)
     .then(() => {})
     .catch(() => {});
